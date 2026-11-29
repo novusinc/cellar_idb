@@ -134,6 +134,45 @@ class IdbFileMetadataStore implements FileMetadataStore {
     return row == null ? 0 : (row as Map)['count'] as int;
   }
 
+  /// Looks for what a damaged database would show, cheaply (no record is read but a
+  /// sample): the number of records is the sum of the totals' counts, no total is
+  /// negative, and a sample of records decodes. Returns what is wrong, or nothing.
+  ///
+  /// Wrong totals are put right by a rebuild, which is what a caller does with a
+  /// non-empty answer.
+  Future<List<String>> check({int sample = 200}) async {
+    final problems = <String>[];
+    final txn = _database.transaction([
+      recordsStore,
+      totalsStore,
+    ], idbModeReadOnly);
+    final records = txn.objectStore(recordsStore);
+    final recordCount = await records.count();
+    var counted = 0;
+    for (final row in await txn.objectStore(totalsStore).getAll()) {
+      final totals = _asMap(row);
+      final count = totals['count'];
+      final bytes = totals['bytes'];
+      if (count is! int || bytes is! int || count < 0 || bytes < 0) {
+        problems.add('the totals of ${totals['partition']} are $totals');
+      } else {
+        counted += count;
+      }
+    }
+    if (counted != recordCount) {
+      problems.add('$recordCount records, and the totals count $counted');
+    }
+    try {
+      for (final row in await records.getAll(null, sample)) {
+        _toInfo(_asMap(row));
+      }
+    } catch (error) {
+      problems.add('a record does not decode: $error');
+    }
+    await txn.completed;
+    return problems;
+  }
+
   // ── Records ────────────────────────────────────────────────────────────────
 
   @override

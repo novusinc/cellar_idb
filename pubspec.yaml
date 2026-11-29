@@ -34,6 +34,9 @@ dependencies:
       ref: a4f7421b05e94f89baffce7c31959fc061aab4ce
       path: idb_sqflite
 
+  # The database factory the guard wraps, and the SQL it reads a file's bookkeeping with.
+  sqflite_common: ^2.5.6
+
   meta: ^1.16.0
 
 dev_dependencies:
