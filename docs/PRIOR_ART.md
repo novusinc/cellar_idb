@@ -177,11 +177,39 @@ tested".
    themselves while it is in use.
 3. **A durability gap, after a power cut (not a kill).** The bytes are fsynced, but not the
    folder after a file is created or renamed, which is what the study above found missing
-   in six of eleven applications. `dart:io` has no call for it, as far as could be found. So
-   after a power cut the last writes may be gone. The database is still consistent with
-   what is left (edge case E1, and reads drop records whose files are gone), but those
-   writes are lost. A small native call (`open` the folder, `fsync` it) through `dart:ffi`
-   would close it on Android, iOS, macOS and Linux.
+   in six of eleven applications. So after a power cut the last writes may be gone. The
+   database is still consistent with what is left (edge case E1, and reads drop records
+   whose files are gone), but those writes are lost. What was found about closing it:
+   - **`dart:io` cannot.** Its `File.open` refuses a folder before calling the system
+     (`runtime/bin/file_macos.cc` and `file_linux.cc`: "Only accept regular files,
+     character devices, and pipes", `EISDIR`), and confirmed by running it.
+   - **`dart:ffi` can,** on Android, Linux, macOS and iOS: `open` the folder read only,
+     `fsync` it, `close` it (`tool/bench_folder_sync.dart`). Measured on macOS, per write
+     (a staged file and its folder, then the key's folder): 0.27 ms against 0.24 ms now.
+   - **On Apple platforms `fsync` is not enough.** Apple's `fsync(2)` page: the drive "may
+     also re-order the data so that later writes may be present, while earlier writes are
+     not. This is not a theoretical edge case." `F_FULLFSYNC` (51) flushes the drive (10.8
+     ms a write here, folders only); `F_BARRIERFSYNC` (85, "fsync + issue barrier to
+     drive", from the SDK's `fcntl.h`) keeps the order (1.36 ms). The order is what this
+     design needs (bytes before the record that names them), and it needs the database's
+     commit to keep it too, which depends on SQLite's own setting on the device.
+   - **On Windows,** `dart:io`'s rename already asks for it: `MoveFileExW` with
+     `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` (`runtime/bin/file_win.cc`). But
+     cellar's `renameOver` on Windows deletes the destination first and then renames, which
+     is neither atomic nor that call's replace; see below.
+   - **In a browser,** OPFS has no flush; the browser decides.
+5. **The rename is atomic on Android, iOS, macOS and Linux, not on Windows, and not
+   promised in a browser.** A promotion is `File.rename`, POSIX `rename(2)` within one
+   volume (the staged folder is inside the data store), which replaces the destination
+   atomically. On Windows cellar's `renameOver` moves the old file away (to delete it even
+   while it is open) and then renames, so for a moment there is no file at the key: the
+   journal finishes the rename after a crash, and a read through the same backend waits
+   for it (E4), but another process could see the gap. Trying `dart:io`'s atomic replace
+   first, and falling back only when the old file is held open, would fix it. In a browser,
+   `move()` was shipped before it was specified, whether it may overwrite has changed
+   ([Mozilla bug 1799237](https://bugzilla.mozilla.org/show_bug.cgi?id=1799237)), and it
+   may be a copy and a delete underneath ([proposal](https://github.com/a-sully/fs/blob/e82fb4eea28b9964a0e16b3671d779527a7b9bcc/MovingNonOpfsFiles.md));
+   the journal is what keeps it right after a crash.
 4. **Memory.** A repair lists a partition's files whole and sorted: measured, the process
    grew by about 62 MB while a listing of 50,000 files was held (`tool/bench_listing_memory.dart`,
    macOS), for the whole repair. A listing that walks one folder at a time holds only that
@@ -195,8 +223,9 @@ tested".
 the partition is used. It is now tested heavily (seeded scenarios, real kills, every guard
 removed once). Its cost is that its most intricate part is also the one that runs least.
 
-**B. Caches are disposable; only what cannot be fetched again is repaired** (the
-`DiskLruCache` rule, per partition). When the database is lost or fails its check, a cache
+**B. Caches are disposable; only what cannot be fetched again is repaired.** *(Rejected by
+the owner, 2026-11-29: some partitions hold files that exist only on the device, and
+downloading a large cache again is a regression.)* The `DiskLruCache` rule, per partition: when the database is lost or fails its check, a cache
 partition's files are deleted and it starts empty; it fills again from the network. A
 partition that holds what cannot be fetched again (the application's `sources`, unsent
 originals: a handful of files) is repaired before the backend is used, with the partition
@@ -215,6 +244,27 @@ player a file with a header or trailer in it; a change of metadata, and every us
 least recently used, either rewrites the file or lives only in the index (lost on a
 rebuild, as Firefox accepts); and a lookup is not trusted without opening the file.
 
+*How the two browsers put the metadata in the file.* Chromium's entry file (from
+[`simple_entry_format.h`](https://chromium.googlesource.com/chromium/src/+/main/net/disk_cache/simple/simple_entry_format.h)):
+a header (a magic number, a version, the key's length and hash), the key, the body, an EOF
+record with the body's CRC32, then the HTTP headers, then an EOF record with their size; it
+reads the end first, because the headers are on the critical path. Firefox's: the body,
+then a metadata block (the key, the headers, the fetch count, the frecency), then a 32-bit
+offset of that block at the very end. For this package that means:
+
+- **The file is no longer the plain file.** Chromium's body sits between a header and a
+  footer; Firefox's starts at byte 0 but has a trailer. A path handed to an image decoder,
+  a video player, an upload or a share sheet would hand them the extra bytes, so the
+  application would need a copy of the body alone (a cost for every large file), or an
+  offset and a length, which most of those take no argument for.
+- **The metadata alone can be changed**, as both do, by rewriting the tail of the file
+  (the block after the body). That is not atomic with the rest unless the whole file is
+  copied and renamed; a torn tail is detected by its checksum and the entry dropped, which
+  a cache accepts and a store of files that exist only on the device does not.
+- **Queries go to an index derived from the files**, as now (Chromium's holds a hash, the
+  last use and a size; Firefox's a few more fields), and an index that is stale gives stale
+  answers until it is rebuilt by opening every file.
+
 **D. Small objects in the database** (SQLite below about 100 KB). Avatars, icons, favicons
 and posters in one transaction with their record: no file, nothing to keep in sync, and
 faster to read. Large objects stay as files, under A or B. **What it costs:** a database that
@@ -226,7 +276,10 @@ names is garbage. It removes the rename over a key and the settle step (edge cas
 E9), but not the repair of a lost database, which can no longer tell from the files which
 version of a key was the live one.
 
-**Recommended: B, and the directory fsync of point 3.** It keeps the core that matches
-ext4 and BlueStore, and replaces the part no one else does with what the most widely
-deployed caches do: delete a cache that cannot be trusted, and repair only what cannot be
-fetched again, while nothing else touches it. D is worth doing later for small images.
+**Recommended now: A, made incremental and lean** (B was rejected). The repair stays the
+way to recover a lost database. What changes: a sweep that compares one folder's files
+with that range's records at a time, a little at every open and timed pass, and remembers
+where it is, so that over days of use every file and record is compared (files added from
+outside included) with one folder's names in memory; sharded keys, so a folder stays
+small; the platforms' own locks instead of the timed lease; and the folder flush of point
+3. D is worth doing later for small images.

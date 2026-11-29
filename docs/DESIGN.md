@@ -568,6 +568,14 @@ phone they are the figure to measure first.
   be found. The database stays consistent with what is left (edge case E1, and a read drops
   a record whose file is gone), but those writes are gone. A native `fsync` of the folder
   through `dart:ffi` would close it ([PRIOR_ART.md](PRIOR_ART.md), point 3).
+- **On Windows, the rename is not atomic.** cellar's `renameOver` moves the old file away
+  (so that it can go while it is open) and then renames, so for a moment there is no file
+  at the key. The journal finishes the rename after a crash, and a read through the same
+  backend waits for it (E4); another process could see the gap. `dart:io`'s own rename is
+  an atomic, write-through replace (`MoveFileExW`), and the fix is to try it first
+  ([PRIOR_ART.md](PRIOR_ART.md), point 5).
+- **In a browser, OPFS's `move()` is not promised to be atomic**, and has no flush; the
+  journal is what keeps a key right after a crash.
 - **The file listing is whole and in memory** (section 6): measured, the process grew by
   about 62 MB while a listing of 50,000 files was held, for the length of the repair
   (`tool/bench_listing_memory.dart`). A `DataStore.list` in key order
