@@ -40,11 +40,14 @@ dependencies:
   meta: ^1.16.0
 
 dev_dependencies:
-  # The StorageBackend conformance battery, from the fork's repository.
+  # The StorageBackend conformance battery, from the fork's repository. Its own
+  # dependency on cellar is to the commit it is taken at, so this ref and the one of
+  # `cellar` above must be the same full 40-character hash (pub does not resolve
+  # anything else).
   cellar_test:
     git:
       url: https://github.com/novusinc/cellar
-      ref: 7fdd4ca
+      ref: 7fdd4ca572a775db03f506cc64f874899b341cc4
       path: cellar_test
 
   lints: ^6.0.0
