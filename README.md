@@ -17,10 +17,44 @@ and its total.
 
 | | |
 |---|---|
-| `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`. `records` (key `[partition, key]`) with four indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size`; and `totals`, one row per partition, changed in the transaction of the record. |
-| `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**: the bytes go to a `DataStore` first and the record is the commit; a delete takes the record first. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing. |
+| `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`, and the **journal** of the file operations the records imply. `records` (key `[partition, key]`) with four indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size`; `totals`, one row per partition, changed in the transaction of the record; and `operations`, the notes of file operations that are owed, nearly always empty. |
+| `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**. Bytes are staged in a `DataStore`, one transaction writes the record and a note, and the file is brought into line with the record. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing the partition. |
 | `openSqliteMetadataStore` (`cellar_idb_sqlite.dart`) | opens the SQLite file **and always returns a usable store**, protecting what is in it (below). |
 | `MetadataSnapshotter` | an hourly, atomic, gzipped copy of every record, from which a rebuild restores what the bytes do not say. |
+
+## How a file and its record stay in step
+
+A file write and a database commit cannot be one atomic step. Comparing a listing of the files
+with the records afterwards (a "rebuild") cannot fix that: the listing is older than the
+comparison, so a write or a delete that lands between them is misjudged, and at 500,000 entries
+it takes two minutes during which the cache cannot be used. So the database, which is
+transactional, is also the **journal** of what the files owe it:
+
+1. New bytes are **staged** (`DataStore.stage`): in the store, at no key, in no listing.
+2. **One transaction** writes the record, the partition's total and a note that the key's file
+   is owed. A delete removes the record and writes the same note.
+3. The file is brought into line with the record **as it is now** (the staged bytes are renamed
+   over the key, or the file is deleted), and the note is cleared.
+
+A process killed after step 2 leaves the note, and `ComposedBackend.open` finishes it before the
+backend is used; one killed before step 2 leaves staged bytes that no record names, which `open`
+discards. So once `open` has returned, every record has its file and every file has its record,
+whatever killed the last process, and nothing lists the partition to find out. A note names a
+place and not an action ("make the file at this key match its record"), so doing one twice, or
+late, after later changes, undoes nothing. Operations of one backend run one at a time, in the
+order asked for, and a read of a key waits for the operation owed for it.
+
+Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms for a write and a record
+without the journal; a read 0.16 ms; an open with nothing owed 2.5 ms, with 100 operations owed
+38 ms (the work is what was interrupted, not the size of the cache).
+
+What the journal cannot know about is the world outside the cache: a file the OS removed, and a
+database that was lost. A read that finds no file drops the record (`onLost`); the timed pass
+(`reconcile`) looks at the oldest sixteen records and, if one is gone, rebuilds; and **`rebuild`**,
+which recreates records from a listing of the files and the latest snapshot, is for a new or
+replaced database only. It works in pages, each its own transaction, so the cache stays usable
+while it runs: a lookup made during a rebuild of 100,000 entries waits 0.1 s, where it waited 21 s
+in one transaction.
 
 ## Why the protections
 
@@ -37,7 +71,8 @@ the newest kept for 30 days) if `idb_sqflite` would damage it; it is opened thro
 first open after a change of format (`.before-upgrade`, kept until three later launches and
 seven days have passed); a consistency check follows every open; and a rebuild recreates the
 records from the data store's listing and the latest snapshot. A kill (SIGKILL) in the middle
-of a commit or of a rebuild leaves the database whole.
+of a commit, of a rebuild, or of file operations (six kills of a process doing concurrent
+writes, overwrites and deletes) leaves the database whole and the files in step with it.
 
 ## Pins
 
