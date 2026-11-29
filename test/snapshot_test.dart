@@ -41,12 +41,13 @@ void main() {
     onError: (error, _) => errors.add(error),
   );
 
-  ComposedBackend backendOver(OpenedMetadata opened) => ComposedBackend(
-    partition: 'files',
-    data: data,
-    metadata: opened.store,
-    now: () => clock,
-  );
+  Future<ComposedBackend> backendOver(OpenedMetadata opened) =>
+      ComposedBackend.open(
+        partition: 'files',
+        data: data,
+        metadata: opened.store,
+        now: () => clock,
+      );
 
   Stream<DataEntry> listing() =>
       Stream.fromFuture(data.list('')).expand((entries) => entries);
@@ -54,7 +55,7 @@ void main() {
   group('writing and reading a snapshot', () {
     test('every record comes back, with what the bytes do not say', () async {
       final opened = await open();
-      final backend = backendOver(opened);
+      final backend = await backendOver(opened);
       await backend.write(
         'a',
         bytes(10),
@@ -182,7 +183,7 @@ void main() {
 
   group('losing the database', () {
     Future<void> fill(OpenedMetadata opened) async {
-      final backend = backendOver(opened);
+      final backend = await backendOver(opened);
       await backend.write(
         'doc',
         bytes(100),
@@ -210,7 +211,7 @@ void main() {
       final reports = await opened.rebuild({'files': listing});
       expect(reports['files']!.added, 2);
       expect(reports['files']!.restored, 2);
-      final backend = backendOver(opened);
+      final backend = await backendOver(opened);
       final doc = (await backend.head('doc'))!;
       expect(doc.contentType, 'application/pdf');
       expect(doc.metadata['fileId'], 'f1');
@@ -261,7 +262,10 @@ void main() {
         final reports = await opened.rebuild({'files': listing});
         expect(reports['files']!.added, 2);
         expect(reports['files']!.restored, 0);
-        expect((await backendOver(opened).head('doc'))!.contentType, isNull);
+        expect(
+          (await (await backendOver(opened)).head('doc'))!.contentType,
+          isNull,
+        );
         await opened.store.close();
       },
     );
@@ -277,7 +281,10 @@ void main() {
         opened = await open();
         final reports = await opened.rebuild({'files': listing});
         expect(reports['files']!.restored, 1, reason: 'only img is the same');
-        expect((await backendOver(opened).head('doc'))!.contentType, isNull);
+        expect(
+          (await (await backendOver(opened)).head('doc'))!.contentType,
+          isNull,
+        );
         await opened.store.close();
       },
     );

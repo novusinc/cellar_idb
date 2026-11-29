@@ -36,7 +36,7 @@ void main() {
         await data.deletePrefix('');
         await data.dispose();
       });
-      return ComposedBackend(
+      return ComposedBackend.open(
         partition: 'files',
         data: data,
         metadata: metadata,

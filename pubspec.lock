@@ -44,14 +44,14 @@ packages:
   cellar:
     dependency: "direct main"
     description:
-      path: "../cellar-fp32"
+      path: "../cellar-w"
       relative: true
     source: path
     version: "0.0.0"
   cellar_test:
     dependency: "direct dev"
     description:
-      path: "../cellar-fp31/cellar_test"
+      path: "../cellar-w/cellar_test"
       relative: true
     source: path
     version: "0.0.0"

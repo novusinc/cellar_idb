@@ -2,10 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/cellar_idb.dart';
 import 'package:cellar_idb/cellar_idb_sqlite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
 import 'package:test/test.dart';
+
+import 'support/in_step.dart';
+import 'support/kill_ops_child.dart' show content;
 
 /// What the database does when the process is killed (SIGKILL: nothing runs, nothing
 /// is flushed) in the middle of a commit and in the middle of a rebuild. SQLite's
@@ -24,10 +29,11 @@ void main() {
     String mode,
     bool Function(String line) until, {
     Duration after = Duration.zero,
+    String script = 'test/support/kill_child.dart',
   }) async {
     final process = await Process.start(Platform.resolvedExecutable, [
       'run',
-      'test/support/kill_child.dart',
+      script,
       dir.path,
       mode,
     ]);
@@ -80,6 +86,85 @@ void main() {
       await opened.store.close();
     },
     skip: Platform.isWindows ? 'no SIGKILL' : null,
+  );
+
+  test(
+    'kills in the middle of writes, overwrites and deletes of files: every open finds the files and the records in step',
+    () async {
+      // Six lives of one cache, each killed at a different moment.
+      var leftToFinish = 0;
+      for (var life = 1; life <= 6; life++) {
+        final lines = await runAndKill(
+          '$life',
+          (l) => l == 'ready',
+          after: Duration(milliseconds: 150 + life * 130),
+          script: 'test/support/kill_ops_child.dart',
+        );
+        final opened = await reopen();
+        expect(opened.needsRebuild, isFalse, reason: opened.events.join('; '));
+        final data = FileDataStore('${dir.path}/data');
+        leftToFinish +=
+            (await opened.store.owedOperations('files')).length +
+            (await data.listStaged()).length;
+        // The open finishes what the dead process owed.
+        final backend = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: opened.store,
+        );
+
+        // Every object's bytes are those of the version its record names.
+        final records = {
+          for (final info in await backend.list('')) info.key: info,
+        };
+        for (final info in records.values) {
+          final v = int.parse(info.metadata['v']!);
+          expect(await backend.read(info.key), content(v), reason: info.key);
+        }
+        // An operation that was acknowledged, with nothing started on its key after
+        // it, is exactly what is there.
+        final lastStarted = <String, String>{};
+        final lastAcked = <String, String>{};
+        for (final line in lines) {
+          final parts = line.split(' ');
+          if (parts.length < 3) continue;
+          (parts[0] == 's' ? lastStarted : lastAcked)[parts[2]] = parts
+              .sublist(1)
+              .join(' ');
+        }
+        var settledKeys = 0;
+        for (final entry in lastAcked.entries) {
+          if (lastStarted[entry.key] != entry.value) continue;
+          settledKeys++;
+          final parts = entry.value.split(' ');
+          if (parts[0] == 'd') {
+            expect(
+              records.containsKey(entry.key),
+              isFalse,
+              reason: entry.value,
+            );
+          } else {
+            expect(
+              records[entry.key]?.metadata['v'],
+              parts[2],
+              reason: entry.value,
+            );
+          }
+        }
+        expect(lines.where((l) => l.startsWith('a ')), isNotEmpty);
+        expect(settledKeys, greaterThan(0));
+        await backend.dispose();
+        await expectInStep(data, opened.store);
+        await opened.store.close();
+      }
+      expect(
+        leftToFinish,
+        greaterThan(0),
+        reason: 'no kill landed in the middle of anything',
+      );
+    },
+    skip: Platform.isWindows ? 'no SIGKILL' : null,
+    timeout: const Timeout(Duration(minutes: 5)),
   );
 
   test(

@@ -32,7 +32,7 @@ void main() {
           await cleanUp();
           if (dir.existsSync()) await dir.delete(recursive: true);
         });
-        return ComposedBackend(
+        return ComposedBackend.open(
           partition: 'files',
           data: FileDataStore(dir.path),
           metadata: metadata,

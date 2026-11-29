@@ -1,37 +1,52 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:cellar/cellar.dart' show EvictionOrder;
+import 'package:cellar/cellar.dart' show EvictionOrder, validateKey;
 import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/src/journal.dart';
 
 /// The cellar keys that carry the use of an object in its metadata: they are the
 /// store's fields, and a copy of an object does not carry them.
 const List<String> _useKeys = ['cellar.accessedAt', 'cellar.accessCount'];
 
 /// A [StorageBackend] for **one partition** whose bytes are in a [DataStore] (files, or
-/// the browser's OPFS) and whose records, one per object, are in a [FileMetadataStore].
+/// the browser's OPFS) and whose records, one per object, are in a
+/// [JournaledMetadataStore].
 ///
-/// - **A write puts the bytes down first, and the record is the commit.** The data
-///   store's write is atomic, then one transaction writes the record and adds to the
-///   partition's total. A crash between leaves a file with no record, which the next
-///   [reconcile] removes or adopts.
-/// - **A delete is the reverse:** the record and the total go first, then the bytes.
+/// **A file and its record are kept in step by the database, not by comparing them.**
+/// A file write and a database commit cannot be one atomic step, so the database, which
+/// is transactional, is also the journal of what the files owe it:
+///
+/// 1. New bytes are **staged**: they are in the data store, at no key and in no listing.
+/// 2. **One transaction** writes the record, the partition's total and a note that the
+///    key's file is owed. A delete removes the record and writes the same note.
+/// 3. The file is brought into line with the record as it is now (the staged bytes are
+///    renamed over the key, or the file is deleted) and the note is cleared.
+///
+/// A process killed after step 2 leaves the note, and [open] does step 3 before the
+/// backend is used. One killed before step 2 leaves staged bytes that no record names,
+/// which [open] discards. So once [open] has returned, every record has its file and
+/// every file has its record, whatever killed the last process, and nothing ever lists
+/// the partition to find out. Step 3 is "make the file match the record", never "do
+/// what was asked then", so repeating it, or doing a stale one late, undoes nothing.
+///
+/// What this does not cover is the world outside the cache: files removed by the OS or
+/// by hand, and a database that was lost. A read that finds no file for a record drops
+/// the record (`onLost`); [reconcile] looks at a few records each pass; and `rebuild`
+/// on the store recreates the records from a listing when the database is new.
+///
 /// - **`head`, `exists` and `list` come from the database** and read no body. Bytes
 ///   stream from the data store and never pass through the database.
 /// - **It is a [UsageSource]:** how many bytes the partition holds is a read of one row,
-///   and the objects to evict first are an index scan, so the lifecycle never lists the
-///   partition. `Cellar` finds the capability by looking down the partition's stack.
-/// - **A read notes a use** in the store, which throttles it itself and never fails the
-///   read. That is what the least-recently-used and least-frequently-used orders sort
-///   by; there is no need to put an `AccessTrackingBackend` over this backend (one
-///   would still work: the store keeps the two keys it writes as fields).
+///   and the objects to evict first are an index scan.
+/// - **A read notes a use** in the store, which throttles it and never fails the read.
 ///
-/// **Ownership.** It does not own [data] or [metadata]: whoever made them closes them.
-/// [dispose] only stops this backend.
+/// **Order.** The file operations of one backend run one at a time, in the order they
+/// were asked for, each reading the record afresh. Two operations on one key made
+/// through *two* backends over the same stores (two tabs) are the caller's to serialize,
+/// as cellar's `StorageBackend` contract says of any backend.
 ///
-/// **Keys.** Every key this backend sees begins with [keyPrefix], the one the `Cellar`
-/// puts in front of every key, and a question about that prefix is a question about the
-/// whole partition, answered from the totals and the indexes.
+/// **Ownership.** It does not own its stores: whoever made them closes them.
 class ComposedBackend
     with DisposeGuard
     implements
@@ -39,20 +54,56 @@ class ComposedBackend
         ImportableBackend,
         MetadataPatchableBackend,
         UsageSource {
-  /// A backend for [partition], keeping bytes in [data] and records in [metadata].
-  ///
-  /// [keyPrefix] is the prefix of every key of the partition, as `Cellar` writes it
-  /// (`user/u1/`, or empty): a question about exactly that prefix is the whole
-  /// partition. [now] is the clock the uses are noted with. [onError] is told of
-  /// what could not be done without failing a caller (a growth listener that threw).
-  ComposedBackend({
+  ComposedBackend._({
     required this.partition,
     required this._data,
     required this._metadata,
-    this.keyPrefix = '',
-    DateTime Function()? now,
+    required this.keyPrefix,
+    required this._staleAfter,
+    required this._now,
     this._onError,
-  }) : _now = now ?? DateTime.now;
+    this._onLost,
+  });
+
+  /// Opens a backend for [partition], keeping bytes in [data] and records in
+  /// [metadata], and **finishes what an earlier process left unfinished** before it
+  /// returns: the file operations the journal still owes, and staged bytes that no
+  /// record names.
+  ///
+  /// [keyPrefix] is the prefix of every key of the partition, as `Cellar` writes it
+  /// (`user/u1/`, or empty): a question about exactly that prefix is the whole
+  /// partition.
+  ///
+  /// [staleAfter] is how old a note or a staged object must be before this backend
+  /// takes it for one that nobody is working on. Zero, the default, is right when one
+  /// process owns the stores (a phone, a desktop): at open, everything left over is
+  /// dead. Where another tab may be in the middle of a write, give it a minute.
+  ///
+  /// [onError] is told of what failed without failing a caller. [onLost] is told of a
+  /// record that was dropped because its file was gone.
+  static Future<ComposedBackend> open({
+    required String partition,
+    required DataStore data,
+    required JournaledMetadataStore metadata,
+    String keyPrefix = '',
+    Duration staleAfter = Duration.zero,
+    DateTime Function()? now,
+    void Function(Object error, StackTrace stackTrace)? onError,
+    void Function(String key)? onLost,
+  }) async {
+    final backend = ComposedBackend._(
+      partition: partition,
+      data: data,
+      metadata: metadata,
+      keyPrefix: keyPrefix,
+      staleAfter: staleAfter,
+      now: now ?? DateTime.now,
+      onError: onError,
+      onLost: onLost,
+    );
+    await backend.recover(olderThan: staleAfter);
+    return backend;
+  }
 
   /// The partition whose records this backend reads and writes.
   final String partition;
@@ -61,12 +112,186 @@ class ComposedBackend
   final String keyPrefix;
 
   final DataStore _data;
-  final FileMetadataStore _metadata;
+  final JournaledMetadataStore _metadata;
+  final Duration _staleAfter;
   final DateTime Function() _now;
   final void Function(Object error, StackTrace stackTrace)? _onError;
+  final void Function(String key)? _onLost;
 
   @override
   String get disposeLabel => 'ComposedBackend($partition)';
+
+  // ── The file side: one operation at a time ─────────────────────────────────
+
+  /// The end of the queue of file operations.
+  Future<void> _queue = Future.value();
+
+  /// The keys, and prefixes, with a file operation waiting or running, and how many.
+  final Map<String, int> _busyKeys = {};
+  final List<String> _busyPrefixes = [];
+
+  /// Keys whose file operation failed (a disk error), with the notes that are still
+  /// owed for them: their record is committed, so the next read tries again first.
+  final Map<String, List<int>> _unsettled = {};
+
+  /// The staged objects this backend is in the middle of committing: never swept.
+  final Set<String> _committing = {};
+
+  /// Notes whose files are in line, to be cleared together.
+  final List<int> _settled = [];
+  Timer? _clearTimer;
+
+  /// Runs [body] after every file operation asked for before it.
+  Future<T> _inOrder<T>(Future<T> Function() body) {
+    final result = _queue.then((_) => body());
+    _queue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// Makes the file at [key] what its record says, as the record is now: the staged
+  /// bytes it names are renamed over the key, or, with no record, the file is deleted.
+  /// Returns the staged object the record names, if any.
+  Future<String?> _settle(String key) async {
+    final entry = await _metadata.entry(partition, key);
+    if (entry == null) {
+      await _data.delete(key);
+      return null;
+    }
+    final staged = entry.staged;
+    // False when it was promoted already: the key holds it.
+    if (staged != null) await _data.promote(staged, key);
+    return staged;
+  }
+
+  /// Makes the files under [prefix] what the records say: files with no record are
+  /// deleted, and staged bytes a record names are promoted.
+  Future<void> _settlePrefix(String prefix) async {
+    final records = await _metadata.stagedUnder(partition, prefix);
+    if (records.isEmpty) {
+      // Nothing is left under the prefix: the whole subtree goes at once. A write that
+      // commits after this read waits its turn behind this operation, and its bytes
+      // are staged, which a delete of objects does not touch.
+      await _data.deletePrefix(prefix);
+      return;
+    }
+    // The files are listed first and the records read after: a file that is listed has
+    // had its record since before the listing, unless the record was removed.
+    final files = await _data.list(prefix);
+    final current = await _metadata.stagedUnder(partition, prefix);
+    for (final file in files) {
+      if (!current.containsKey(file.key)) await _data.delete(file.key);
+    }
+    for (final record in current.entries) {
+      final staged = record.value;
+      if (staged != null) await _data.promote(staged, record.key);
+    }
+  }
+
+  /// Does the file operation the note [note] is for, in its turn, and marks the note
+  /// to be cleared. While it waits or runs, a read of the key waits for it. Returns the
+  /// staged object the key's record names afterwards, if any.
+  Future<String?> _afterCommit({String? key, String? prefix, int? note}) async {
+    if (key != null) {
+      _busyKeys[key] = (_busyKeys[key] ?? 0) + 1;
+    } else {
+      _busyPrefixes.add(prefix!);
+    }
+    try {
+      final String? staged;
+      if (key != null) {
+        staged = await _inOrder(() => _settle(key));
+        // Whatever failed for this key before is done now too.
+        _unsettled.remove(key)?.forEach(_clearLater);
+      } else {
+        staged = null;
+        await _inOrder(() => _settlePrefix(prefix!));
+      }
+      if (note != null) _clearLater(note);
+      return staged;
+    } catch (_) {
+      // The note stays owed. A read of the key tries again, and so does the next open.
+      if (key != null && note != null) {
+        _unsettled.putIfAbsent(key, () => []).add(note);
+      }
+      rethrow;
+    } finally {
+      if (key != null) {
+        final left = _busyKeys[key]! - 1;
+        if (left == 0) {
+          _busyKeys.remove(key);
+        } else {
+          _busyKeys[key] = left;
+        }
+      } else {
+        _busyPrefixes.remove(prefix);
+      }
+    }
+  }
+
+  /// Waits until no file operation is waiting or running for [key], and does again
+  /// one that failed.
+  Future<void> _ready(String key) async {
+    while (_busyKeys.containsKey(key) || _busyPrefixes.any(key.startsWith)) {
+      await _queue;
+    }
+    if (_unsettled.containsKey(key)) await _afterCommit(key: key);
+  }
+
+  /// Clears [note] with the others that settle in the next moments: one small
+  /// transaction for many, not one each.
+  void _clearLater(int note) {
+    _settled.add(note);
+    _clearTimer ??= Timer(const Duration(seconds: 1), () {
+      _clearTimer = null;
+      unawaited(_clearSettled());
+    });
+  }
+
+  Future<void> _clearSettled() async {
+    if (_settled.isEmpty) return;
+    final notes = List.of(_settled);
+    _settled.clear();
+    try {
+      await _metadata.clearOperations(notes);
+    } catch (error, stackTrace) {
+      // They stay, and are done again at the next open, which changes nothing.
+      _onError?.call(error, stackTrace);
+    }
+  }
+
+  /// Finishes what was left unfinished: every file operation the journal owes that is
+  /// older than [olderThan], then every staged object older than that which no record
+  /// is waiting for. [open] runs it; it is safe to run at any time.
+  Future<void> recover({Duration olderThan = Duration.zero}) async {
+    checkNotDisposed();
+    final before = _now().subtract(olderThan);
+    final owed = await _metadata.owedOperations(
+      partition,
+      before: olderThan == Duration.zero ? null : before,
+    );
+    for (final operation in owed) {
+      await _afterCommit(
+        key: operation.key,
+        prefix: operation.prefix,
+        note: operation.id,
+      );
+    }
+    await _clearSettled();
+    // What is still staged now was never committed, or was replaced before it was
+    // promoted: nothing names it.
+    for (final staged in await _data.listStaged()) {
+      if (_committing.contains(staged.id)) continue;
+      if (olderThan != Duration.zero && staged.modified.isAfter(before)) {
+        continue;
+      }
+      try {
+        await _data.discardStaged(staged.id);
+      } catch (error, stackTrace) {
+        // One that a writer still holds open cannot be removed, and is not ours.
+        _onError?.call(error, stackTrace);
+      }
+    }
+  }
 
   // ── Write ──────────────────────────────────────────────────────────────────
 
@@ -77,9 +302,10 @@ class ComposedBackend
     WriteOptions options = const WriteOptions(),
   ]) async {
     checkNotDisposed();
-    await _data.write(key, bytes);
+    validateKey(key);
+    final staged = await _stage(() => _data.stageBytes(bytes));
     options.onProgress?.call(bytes.length, bytes.length);
-    await _commit(key, options.contentType, options.metadata);
+    await _commit(key, staged, options.contentType, options.metadata);
   }
 
   @override
@@ -89,15 +315,17 @@ class ComposedBackend
     WriteOptions options = const WriteOptions(),
   ]) async {
     checkNotDisposed();
+    validateKey(key);
     final onProgress = options.onProgress;
-    await _data.writeStream(
-      key,
-      byteStream,
-      onProgress: onProgress == null
-          ? null
-          : (written) => onProgress(written, null),
+    final staged = await _stage(
+      () => _data.stage(
+        byteStream,
+        onProgress: onProgress == null
+            ? null
+            : (written) => onProgress(written, null),
+      ),
     );
-    await _commit(key, options.contentType, options.metadata);
+    await _commit(key, staged, options.contentType, options.metadata);
   }
 
   @override
@@ -108,77 +336,142 @@ class ComposedBackend
     WriteOptions options = const WriteOptions(),
   }) async {
     checkNotDisposed();
-    await _data.importFile(key, path, move: move);
-    await _commit(key, options.contentType, options.metadata);
+    validateKey(key);
+    final staged = await _stage(() => _data.stageFile(path, move: move));
+    await _commit(
+      key,
+      staged,
+      options.contentType,
+      options.metadata,
+      // A file that was moved in goes back where it was if its record cannot be
+      // written: it may be the only copy.
+      giveBackTo: move ? path : null,
+    );
   }
 
-  /// Writes the record of the object now at [key], from what the data store says
-  /// about its bytes, and tells the growth listeners if the partition grew.
+  /// Stages bytes, and marks them as this backend's own until they are committed.
+  Future<StagedObject> _stage(Future<StagedObject> Function() stage) async {
+    final staged = await stage();
+    _committing.add(staged.id);
+    return staged;
+  }
+
+  /// Commits the record of [staged] as the object at [key], then puts the bytes there.
   Future<void> _commit(
     String key,
+    StagedObject staged,
     String? contentType,
-    Map<String, String> callerMetadata,
-  ) async {
-    final stat = await _data.stat(key);
-    if (stat == null) {
-      throw WriteError(
-        key,
-        cause: StateError('the object is gone after it was written'),
-      );
+    Map<String, String> callerMetadata, {
+    String? giveBackTo,
+  }) async {
+    try {
+      final before = _listeners.isEmpty ? 0 : await _total();
+      final int note;
+      try {
+        note = await _metadata.commitStaged(
+          partition,
+          ObjectInfo(
+            key: key,
+            size: staged.size,
+            lastModified: staged.modified,
+            contentType: contentType,
+            metadata: callerMetadata,
+          ),
+          staged: staged.id,
+        );
+      } catch (_) {
+        // No record names the bytes: they are not an object, and never were.
+        if (giveBackTo != null) {
+          await _data.returnStaged(staged.id, giveBackTo);
+        } else {
+          await _data.discardStaged(staged.id);
+        }
+        rethrow;
+      }
+      final current = await _afterCommit(key: key, note: note);
+      // Another write, or a delete, of the key was committed before these bytes
+      // were put there: the record names other bytes, and these are nobody's.
+      if (current != staged.id) await _data.discardStaged(staged.id);
+      if (_listeners.isNotEmpty) await _tellGrowth(before);
+    } finally {
+      _committing.remove(staged.id);
     }
-    final before = _listeners.isEmpty ? 0 : await _total();
-    await _metadata.commit(
-      partition,
-      ObjectInfo(
-        key: key,
-        size: stat.size,
-        lastModified: stat.modified,
-        contentType: contentType,
-        metadata: callerMetadata,
-      ),
-    );
-    if (_listeners.isNotEmpty) await _tellGrowth(before);
   }
 
   // ── Read ───────────────────────────────────────────────────────────────────
 
   @override
-  Stream<List<int>> readStream(String key) {
+  Stream<List<int>> readStream(String key) async* {
     checkNotDisposed();
+    await _ready(key);
+    try {
+      // Not `yield*`: that hands the stream's error to the listener without this
+      // function ever seeing it.
+      await for (final chunk in _data.readStream(key)) {
+        yield chunk;
+      }
+    } on FileNotFoundError {
+      await _dropIfLost(key);
+      rethrow;
+    }
     _noteUse(key);
-    return _data.readStream(key);
   }
 
   @override
-  Future<Uint8List> read(String key) async {
-    checkNotDisposed();
-    final bytes = await _data.read(key);
-    _noteUse(key);
-    return bytes;
-  }
+  Future<Uint8List> read(String key) => _reading(key, () => _data.read(key));
 
   @override
   Future<Uint8List> readRange(
     String key, {
     required int start,
     required int length,
-  }) async {
-    checkNotDisposed();
-    final bytes = await _data.readRange(key, start: start, length: length);
-    _noteUse(key);
-    return bytes;
-  }
+  }) => _reading(key, () => _data.readRange(key, start: start, length: length));
 
   @override
   Future<MaterializedFile> materialize(
     String key, {
     bool decrypt = true,
     bool exclusive = false,
-  }) async {
+  }) => _reading(key, () => _data.materialize(key, exclusive: exclusive));
+
+  /// Reads [key] with [read] once its file is in line, notes the use, and, when the
+  /// file is not there, drops a record that says it is.
+  Future<T> _reading<T>(String key, Future<T> Function() read) async {
     checkNotDisposed();
-    final file = await _data.materialize(key, exclusive: exclusive);
+    await _ready(key);
+    final T result;
+    try {
+      result = await read();
+    } on FileNotFoundError {
+      await _dropIfLost(key);
+      rethrow;
+    }
     _noteUse(key);
-    return file;
+    return result;
+  }
+
+  /// A read found no file at [key]. If a record still says there is one, and nothing is
+  /// owed for the key, the file was removed from outside: the record is dropped, so the
+  /// cache stops offering what it does not have.
+  Future<void> _dropIfLost(String key) async {
+    try {
+      final lost = await _inOrder(() async {
+        final entry = await _metadata.entry(partition, key);
+        if (entry == null) return false;
+        if (await _data.exists(key)) return false;
+        final staged = entry.staged;
+        if (staged != null && await _data.isStaged(staged)) {
+          // Its bytes are still staged: put them where they belong instead.
+          await _data.promote(staged, key);
+          return false;
+        }
+        await _metadata.remove(partition, key);
+        return true;
+      });
+      if (lost) _onLost?.call(key);
+    } catch (error, stackTrace) {
+      _onError?.call(error, stackTrace);
+    }
   }
 
   /// Notes a use of [key], without waiting for it: a read does not wait for, or fail
@@ -209,25 +502,13 @@ class ComposedBackend
     String key, {
     String? contentType,
     Map<String, String> metadata = const {},
-  }) async {
+  }) {
     checkNotDisposed();
-    final info = await _metadata.get(partition, key);
-    if (info == null) throw FileNotFoundError(key);
-    // The caller's metadata and content type are replaced; the use of the object is
-    // the store's and stays.
-    await _metadata.commit(
+    return _metadata.replaceMetadata(
       partition,
-      ObjectInfo(
-        key: key,
-        size: info.size,
-        lastModified: info.lastModified,
-        contentType: contentType,
-        metadata: {
-          for (final use in _useKeys)
-            if (info.metadata.containsKey(use)) use: info.metadata[use]!,
-          ...metadata,
-        },
-      ),
+      key,
+      contentType: contentType,
+      metadata: metadata,
     );
   }
 
@@ -242,34 +523,43 @@ class ComposedBackend
   @override
   Future<void> delete(String key) async {
     checkNotDisposed();
-    await _metadata.remove(partition, key);
-    await _data.delete(key);
+    final note = await _metadata.removeLogged(partition, key);
+    if (note != null) await _afterCommit(key: key, note: note);
   }
 
   @override
   Future<void> deletePrefix(String prefix) async {
     checkNotDisposed();
-    await _metadata.removePrefix(partition, prefix);
-    await _data.deletePrefix(prefix);
+    final note = await _metadata.removePrefixLogged(partition, prefix);
+    if (note != null) await _afterCommit(prefix: prefix, note: note);
   }
 
   @override
   Future<void> copy(String sourceKey, String destKey) async {
     checkNotDisposed();
+    validateKey(destKey);
     final info = await _metadata.get(partition, sourceKey);
     if (info == null) throw FileNotFoundError(sourceKey);
     if (sourceKey == destKey) return;
-    await _data.writeStream(destKey, _data.readStream(sourceKey));
-    await _commit(destKey, info.contentType, {
+    await _ready(sourceKey);
+    final staged = await _stage(() => _data.stage(_data.readStream(sourceKey)));
+    await _commit(destKey, staged, info.contentType, {
       for (final entry in info.metadata.entries)
         if (!_useKeys.contains(entry.key)) entry.key: entry.value,
     });
   }
 
+  /// Stops this backend: it waits for the file operations in hand and clears their
+  /// notes. The stores are not closed.
   @override
   Future<void> dispose() async {
+    if (isDisposed) return;
     markDisposed();
     _listeners.clear();
+    _clearTimer?.cancel();
+    _clearTimer = null;
+    await _queue;
+    await _clearSettled();
   }
 
   // ── UsageSource ────────────────────────────────────────────────────────────
@@ -341,13 +631,42 @@ class ComposedBackend
     }
   }
 
+  /// How many records [reconcile] looks at each pass, to notice files that were
+  /// removed from outside.
+  static const int reconcileSample = 16;
+
+  /// Called by the lifecycle before each timed pass. The journal keeps the files and
+  /// the records in step, so there is nothing to compare; this does what only time
+  /// reveals. It finishes what a process that died (another tab) left owed for more
+  /// than a minute, and it looks at a few of the oldest records for files that were
+  /// removed from outside (the OS clearing a cache folder). If one is gone it drops
+  /// that record, and since such a purge rarely takes one file, it then checks the
+  /// rest, in pages, with the store's rebuild.
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
-    await _metadata.rebuild(
-      partition,
-      Stream.fromFuture(_data.list('')).expand((entries) => entries),
+    final grace = _staleAfter > const Duration(minutes: 1)
+        ? _staleAfter
+        : const Duration(minutes: 1);
+    await recover(olderThan: grace);
+    final sample = await _metadata.candidates(
+      partitions: {partition},
+      order: EvictionOrder.oldestWritten,
+      limit: reconcileSample,
     );
+    var lost = false;
+    for (final info in sample) {
+      if (_busyKeys.containsKey(info.key)) continue;
+      if (await _data.exists(info.key)) continue;
+      await _dropIfLost(info.key);
+      lost = true;
+    }
+    if (lost) {
+      await _metadata.rebuild(
+        partition,
+        Stream.fromFuture(_data.list('')).expand((entries) => entries),
+      );
+    }
   }
 
   @override

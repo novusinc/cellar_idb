@@ -336,9 +336,8 @@ void main() {
           kinds(opened),
           contains(MetadataOpenEventKind.consistencyCheckFailed),
         );
-        await opened.store.rebuild(
-          'files',
-          Stream.fromIterable([
+        await opened.rebuild({
+          'files': () => Stream.fromIterable([
             for (var i = 0; i < 3; i++)
               DataEntry(
                 key: 'k$i',
@@ -346,8 +345,10 @@ void main() {
                 modified: DateTime.utc(2026, 11, 29),
               ),
           ]),
-        );
+        });
         expect(await opened.store.check(), isEmpty);
+        expect(await opened.store.totalBytes(partition: 'files'), 21);
+        expect(await opened.store.count('files'), 3);
         await opened.store.close();
       },
     );

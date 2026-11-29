@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
+import 'package:cellar/cellar_lowlevel.dart' show ObjectInfo;
 import 'package:cellar_idb/cellar_idb_sqlite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
@@ -91,6 +92,25 @@ void main() {
         }
         expect(await opened.store.check(), isEmpty);
       });
+
+      test(
+        'takes a write and its note, and a delete, as a new database does',
+        () async {
+          final note = await opened.store.commitStaged(
+            'files',
+            ObjectInfo(
+              key: 'new',
+              size: 5,
+              lastModified: DateTime.utc(2026, 6),
+            ),
+            staged: '1-a',
+          );
+          expect((await opened.store.owedOperations('files')).single.id, note);
+          await opened.store.clearOperations([note]);
+          expect(await opened.store.removeLogged('files', 'new'), isNotNull);
+          expect(await opened.store.check(), isEmpty);
+        },
+      );
 
       test('orders its records for eviction as it did', () async {
         final orders = (expected['orders']! as Map)

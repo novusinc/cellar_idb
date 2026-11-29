@@ -107,6 +107,13 @@ class OpenedMetadata {
     for (final entry in listings.entries) {
       reports[entry.key] = await store.rebuild(entry.key, entry.value());
     }
+    // A total changes with its record, so one that is wrong is damage, which only a
+    // count of the records puts right.
+    if ((await store.check()).isNotEmpty) {
+      for (final partition in listings.keys) {
+        await store.recountTotals(partition);
+      }
+    }
     _needsRebuild = false;
     snapshotter.paused = false;
     return reports;

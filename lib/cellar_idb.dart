@@ -5,4 +5,6 @@ library;
 
 export 'src/composed_backend.dart' show ComposedBackend;
 export 'src/idb_file_metadata_store.dart' show IdbFileMetadataStore;
+export 'src/journal.dart'
+    show JournalEntry, JournaledMetadataStore, OwedOperation;
 export 'src/snapshot_lookup.dart' show SnapshotLookup, SnapshotRecord;

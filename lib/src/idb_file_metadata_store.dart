@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/src/journal.dart';
 import 'package:cellar_idb/src/snapshot_lookup.dart';
 import 'package:idb_shim/idb_shim.dart';
 
@@ -18,13 +19,16 @@ const int _maxInt = 9007199254740991;
 /// IndexedDB on the web, SQLite on the VM and on devices (`idb_sqflite`), sembast in
 /// memory in tests.
 ///
-/// **Layout.** Two object stores. `records` holds one record per object under the key
+/// **Layout.** Three object stores. `records` holds one record per object under the key
 /// `[partition, key]`, with four indexes, each led by the partition so that every order
 /// is a range over one partition: `byModified` (`lastModified`, oldest written),
 /// `byUsed` (`lastUsed`, least recently used), `byCount` (`accessCount` then
 /// `lastUsed`, least frequently used) and `bySize` (`size`). `totals` holds one row per
 /// partition, `{bytes, count}`, changed in the same transaction as the record, so "how
-/// many bytes" is a read of one row and never a count or a sum.
+/// many bytes" is a read of one row and never a count or a sum. `operations` holds the
+/// file operations that are owed (see [JournaledMetadataStore]): a row is written in
+/// the transaction that changes a record and cleared when the file has caught up, so it
+/// is nearly always empty.
 ///
 /// **Times are whole microseconds** since the epoch, as numbers, not dates.
 ///
@@ -35,7 +39,7 @@ const int _maxInt = 9007199254740991;
 /// `EvictionPolicy` reads, and the same two keys in the metadata of a [commit] or a
 /// [patch] set the fields, so an `AccessTrackingBackend` over a backend built on this
 /// store keeps working.
-class IdbFileMetadataStore implements FileMetadataStore {
+class IdbFileMetadataStore implements JournaledMetadataStore {
   /// A store over [database], which was opened at [schemaVersion] with
   /// [createSchema].
   ///
@@ -62,6 +66,9 @@ class IdbFileMetadataStore implements FileMetadataStore {
 
   /// The object store of the totals, one row per partition.
   static const String totalsStore = 'totals';
+
+  /// The object store of the file operations that are owed.
+  static const String operationsStore = 'operations';
 
   /// The index of the order of writing: `[partition, lastModified]`.
   static const String byModified = 'byModified';
@@ -113,6 +120,11 @@ class IdbFileMetadataStore implements FileMetadataStore {
       records.createIndex(byCount, ['partition', 'accessCount', 'lastUsed']);
       records.createIndex(bySize, ['partition', 'size']);
       database.createObjectStore(totalsStore, keyPath: 'partition');
+      database.createObjectStore(
+        operationsStore,
+        keyPath: 'id',
+        autoIncrement: true,
+      );
     }
   }
 
@@ -326,6 +338,220 @@ class IdbFileMetadataStore implements FileMetadataStore {
     await txn.completed;
   }
 
+  // ── The journal of file operations ─────────────────────────────────────────
+
+  @override
+  Future<int> commitStaged(
+    String partition,
+    ObjectInfo info, {
+    required String staged,
+  }) async {
+    final txn = _database.transaction([
+      recordsStore,
+      totalsStore,
+      operationsStore,
+    ], idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    final previous = await records.getObject([partition, info.key]);
+    await records.put(_toRecord(partition, info, staged: staged));
+    await _addToTotals(
+      txn,
+      partition,
+      bytes:
+          info.size - (previous == null ? 0 : _asMap(previous)['size'] as int),
+      count: previous == null ? 1 : 0,
+    );
+    final id = await _note(txn, partition, key: info.key);
+    await txn.completed;
+    return id;
+  }
+
+  @override
+  Future<int?> removeLogged(String partition, String key) async {
+    final txn = _database.transaction([
+      recordsStore,
+      totalsStore,
+      operationsStore,
+    ], idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    final previous = await records.getObject([partition, key]);
+    int? id;
+    if (previous != null) {
+      await records.delete([partition, key]);
+      await _addToTotals(
+        txn,
+        partition,
+        bytes: -(_asMap(previous)['size'] as int),
+        count: -1,
+      );
+      id = await _note(txn, partition, key: key);
+    }
+    await txn.completed;
+    return id;
+  }
+
+  @override
+  Future<int?> removePrefixLogged(String partition, String prefix) async {
+    final txn = _database.transaction([
+      recordsStore,
+      totalsStore,
+      operationsStore,
+    ], idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    final range = _prefixRange(partition, prefix);
+    final gone = await records.getAll(range);
+    int? id;
+    if (gone.isNotEmpty) {
+      await records.delete(range);
+      var bytes = 0;
+      for (final row in gone) {
+        bytes += _asMap(row)['size'] as int;
+      }
+      await _addToTotals(txn, partition, bytes: -bytes, count: -gone.length);
+      id = await _note(txn, partition, prefix: prefix);
+    }
+    await txn.completed;
+    return id;
+  }
+
+  /// Writes the note that the file of [key], or the files under [prefix], are owed,
+  /// inside [txn].
+  Future<int> _note(
+    Transaction txn,
+    String partition, {
+    String? key,
+    String? prefix,
+  }) async {
+    final id = await txn.objectStore(operationsStore).add({
+      'partition': partition,
+      'key': ?key,
+      'prefix': ?prefix,
+      'at': _now().toUtc().microsecondsSinceEpoch,
+    });
+    return id as int;
+  }
+
+  @override
+  Future<JournalEntry?> entry(String partition, String key) async {
+    final txn = _database.transaction(recordsStore, idbModeReadOnly);
+    final raw = await txn.objectStore(recordsStore).getObject([partition, key]);
+    await txn.completed;
+    if (raw == null) return null;
+    final record = _asMap(raw);
+    return JournalEntry(_toInfo(record), record['staged'] as String?);
+  }
+
+  @override
+  Future<Map<String, String?>> stagedUnder(
+    String partition,
+    String prefix,
+  ) async {
+    final txn = _database.transaction(recordsStore, idbModeReadOnly);
+    final rows = await txn
+        .objectStore(recordsStore)
+        .getAll(_prefixRange(partition, prefix));
+    await txn.completed;
+    return {
+      for (final row in rows.map(_asMap))
+        row['key']! as String: row['staged'] as String?,
+    };
+  }
+
+  @override
+  Future<void> replaceMetadata(
+    String partition,
+    String key, {
+    String? contentType,
+    Map<String, String> metadata = const {},
+  }) async {
+    final txn = _database.transaction(recordsStore, idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    final raw = await records.getObject([partition, key]);
+    if (raw == null) {
+      await txn.completed;
+      throw FileNotFoundError(key);
+    }
+    final record = Map<String, Object?>.of(_asMap(raw));
+    if (contentType == null) {
+      record.remove('contentType');
+    } else {
+      record['contentType'] = contentType;
+    }
+    record['metadata'] = {
+      for (final entry in metadata.entries)
+        if (entry.key != _accessedAtKey && entry.key != _accessCountKey)
+          entry.key: entry.value,
+    };
+    await records.put(record);
+    await txn.completed;
+  }
+
+  @override
+  Future<List<OwedOperation>> owedOperations(
+    String partition, {
+    DateTime? before,
+  }) async {
+    final txn = _database.transaction(operationsStore, idbModeReadOnly);
+    final rows = await txn.objectStore(operationsStore).getAll();
+    await txn.completed;
+    final cutoff = before?.toUtc().microsecondsSinceEpoch;
+    return [
+      for (final row in rows.map(_asMap))
+        if (row['partition'] == partition &&
+            (cutoff == null || (row['at']! as int) < cutoff))
+          _toOperation(row),
+    ];
+  }
+
+  @override
+  Future<bool> isOwed(String partition, String key) async {
+    final txn = _database.transaction(operationsStore, idbModeReadOnly);
+    final rows = await txn.objectStore(operationsStore).getAll();
+    await txn.completed;
+    return _owes(rows, partition, key);
+  }
+
+  /// Whether one of the notes [rows] is about [key] of [partition].
+  bool _owes(List<Object?> rows, String partition, String key) {
+    for (final row in rows.map(_asMap)) {
+      if (row['partition'] != partition) continue;
+      final prefix = row['prefix'] as String?;
+      if (row['key'] == key || (prefix != null && key.startsWith(prefix))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  Future<void> clearOperations(Iterable<int> ids) async {
+    if (ids.isEmpty) return;
+    final sorted = ids.toList()..sort();
+    final txn = _database.transaction(operationsStore, idbModeReadWrite);
+    final operations = txn.objectStore(operationsStore);
+    // Notes are numbered as they are written, so those of a burst are a run of
+    // numbers, which goes in one delete and not one each.
+    var from = 0;
+    for (var i = 1; i <= sorted.length; i++) {
+      if (i < sorted.length && sorted[i] == sorted[i - 1] + 1) continue;
+      await operations.delete(
+        i - from == 1
+            ? sorted[from]
+            : KeyRange.bound(sorted[from], sorted[i - 1]),
+      );
+      from = i;
+    }
+    await txn.completed;
+  }
+
+  OwedOperation _toOperation(Map<String, Object?> row) => OwedOperation(
+    id: row['id']! as int,
+    partition: row['partition']! as String,
+    key: row['key'] as String?,
+    prefix: row['prefix'] as String?,
+    at: DateTime.fromMicrosecondsSinceEpoch(row['at']! as int, isUtc: true),
+  );
+
   // ── What eviction needs ────────────────────────────────────────────────────
 
   @override
@@ -434,119 +660,235 @@ class IdbFileMetadataStore implements FileMetadataStore {
     }
   }
 
+  /// How many files, or records, a rebuild handles in one transaction: small enough
+  /// that a lookup or a write made meanwhile waits for one page and not for the rebuild.
+  static const int rebuildPageSize = 500;
+
+  /// **Only for a database that was lost or replaced, or whose files were removed from
+  /// outside** (the journal keeps a healthy one in step by itself, see
+  /// [JournaledMetadataStore]). It works in pages of [rebuildPageSize], each its own
+  /// transaction, so the store stays usable while it runs, and it leaves alone whatever
+  /// a running writer may be in the middle of: a record committed, or a file written,
+  /// since just before the rebuild began, and a key the journal owes an operation for.
   @override
   Future<RebuildReport> rebuild(
     String partition,
     Stream<DataEntry> dataListing,
   ) async {
     // The listing is of the files as they were from about now. Whatever is committed
-    // after this moment, and whatever file appears after it, the listing may not show
-    // (a write puts the bytes down and then commits the record), so it is left for
-    // the next pass: judging it by the clock when the listing ends would delete the
-    // record of a write that landed while a long listing ran. The grace period is for
-    // the commit that is just behind its bytes and for clocks that differ a little.
+    // after this moment the listing may not show, so it is left for the next pass:
+    // judging it by the clock when the listing ends would delete the record of a write
+    // that landed while a long listing ran. The grace period is for a record that is
+    // just behind its bytes and for clocks that differ a little.
     final cutoff = _now()
         .subtract(_rebuildGrace)
         .toUtc()
         .microsecondsSinceEpoch;
-    final files = <String, DataEntry>{};
-    await for (final entry in dataListing) {
-      files[entry.key] = entry;
-    }
-
-    // The snapshot is a file read, which cannot happen inside a transaction (a
-    // browser ends one that waits for anything but its own requests), so it is
-    // loaded first, and only if some file has no record.
+    var kept = 0;
+    var added = 0;
+    var dropped = 0;
+    var restored = 0;
+    final listed = <String>{};
     SnapshotLookup? snapshot;
-    final source = snapshotSource;
-    if (source != null) {
-      final txn = _database.transaction(recordsStore, idbModeReadOnly);
-      final have = {
-        for (final key
-            in await txn
-                .objectStore(recordsStore)
-                .getAllKeys(_prefixRange(partition, '')))
-          (key as List)[1] as String,
-      };
+    var snapshotAsked = false;
+
+    // ── Every file has a record ──
+    Future<void> page(List<DataEntry> files) async {
+      // The snapshot is a file read, which cannot happen inside a transaction (a
+      // browser ends one that waits for anything but its own requests), so whether
+      // it is needed is found out first.
+      final source = snapshotSource;
+      if (source != null && !snapshotAsked) {
+        final txn = _database.transaction(recordsStore, idbModeReadOnly);
+        final records = txn.objectStore(recordsStore);
+        var lost = false;
+        for (final file in files) {
+          if (await records.getObject([partition, file.key]) == null) {
+            lost = true;
+            break;
+          }
+        }
+        await txn.completed;
+        if (lost) {
+          snapshotAsked = true;
+          snapshot = await source();
+        }
+      }
+      final txn = _database.transaction([
+        recordsStore,
+        totalsStore,
+        operationsStore,
+      ], idbModeReadWrite);
+      final records = txn.objectStore(recordsStore);
+      final owed = await txn.objectStore(operationsStore).getAll();
+      var bytes = 0;
+      var count = 0;
+      for (final file in files) {
+        final raw = await records.getObject([partition, file.key]);
+        if (raw == null) {
+          // No record: a write that has not committed yet, a delete whose file is
+          // still to go, or a file that lost its record.
+          if (file.modified.toUtc().microsecondsSinceEpoch > cutoff) continue;
+          if (_owes(owed, partition, file.key)) continue;
+          // What the bytes do not say comes from the snapshot, for the same object.
+          final before = snapshot?.recordOf(partition, file.key);
+          final same = before != null && before.size == file.size;
+          if (same) restored++;
+          await records.put(
+            _toRecord(
+              partition,
+              ObjectInfo(
+                key: file.key,
+                size: file.size,
+                lastModified: file.modified,
+                contentType: same ? before.contentType : null,
+                metadata: same
+                    ? {
+                        ...before.metadata,
+                        if (before.lastAccessed != null)
+                          _accessedAtKey: '${before.lastAccessed}',
+                        if (before.accessCount > 0)
+                          _accessCountKey: '${before.accessCount}',
+                      }
+                    : const {},
+              ),
+            ),
+          );
+          added++;
+          bytes += file.size;
+          count++;
+          continue;
+        }
+        final record = Map<String, Object?>.of(_asMap(raw));
+        final size = record['size']! as int;
+        if (size != file.size &&
+            !_recent(record, cutoff) &&
+            !_owes(owed, partition, file.key)) {
+          // The bytes are the truth about size and time, whatever the record says.
+          record['size'] = file.size;
+          record['lastModified'] = file.modified.toUtc().microsecondsSinceEpoch;
+          _setUse(
+            record,
+            record['lastAccessed'] as int?,
+            record['accessCount']! as int,
+          );
+          await records.put(record);
+          bytes += file.size - size;
+        }
+        kept++;
+      }
+      await _addToTotals(txn, partition, bytes: bytes, count: count);
       await txn.completed;
-      final lost = files.values.any(
-        (file) =>
-            !have.contains(file.key) &&
-            file.modified.toUtc().microsecondsSinceEpoch <= cutoff,
-      );
-      if (lost) snapshot = await source();
     }
 
+    var buffer = <DataEntry>[];
+    await for (final entry in dataListing) {
+      listed.add(entry.key);
+      buffer.add(entry);
+      if (buffer.length >= rebuildPageSize) {
+        await page(buffer);
+        buffer = <DataEntry>[];
+      }
+    }
+    if (buffer.isNotEmpty) await page(buffer);
+
+    // ── Every record has a file ──
+    String? after;
+    while (true) {
+      final read = _database.transaction(recordsStore, idbModeReadOnly);
+      final rows = await read
+          .objectStore(recordsStore)
+          .getAll(
+            KeyRange.bound(
+              [partition, after ?? ''],
+              [partition, '￿'],
+              after != null,
+            ),
+            rebuildPageSize,
+          );
+      await read.completed;
+      if (rows.isEmpty) break;
+      final unlisted = <String>[];
+      for (final record in rows.map(_asMap)) {
+        final key = record['key']! as String;
+        if (listed.contains(key)) continue;
+        if (_recent(record, cutoff)) {
+          kept++;
+        } else {
+          unlisted.add(key);
+        }
+      }
+      if (unlisted.isNotEmpty) {
+        final txn = _database.transaction([
+          recordsStore,
+          totalsStore,
+          operationsStore,
+        ], idbModeReadWrite);
+        final records = txn.objectStore(recordsStore);
+        final owed = await txn.objectStore(operationsStore).getAll();
+        var bytes = 0;
+        var count = 0;
+        for (final key in unlisted) {
+          // Read again: it may have been rewritten, or removed, since the page.
+          final raw = await records.getObject([partition, key]);
+          if (raw == null) continue;
+          final record = _asMap(raw);
+          if (_recent(record, cutoff) || _owes(owed, partition, key)) {
+            kept++;
+            continue;
+          }
+          await records.delete([partition, key]);
+          dropped++;
+          bytes -= record['size']! as int;
+          count--;
+        }
+        await _addToTotals(txn, partition, bytes: bytes, count: count);
+        await txn.completed;
+      }
+      if (rows.length < rebuildPageSize) break;
+      after = _asMap(rows.last)['key']! as String;
+    }
+    return RebuildReport(
+      kept: kept,
+      added: added,
+      dropped: dropped,
+      restored: restored,
+    );
+  }
+
+  /// Whether [record] was committed after [cutoff]: by a writer that may still be at
+  /// work.
+  bool _recent(Map<String, Object?> record, int cutoff) =>
+      ((record['committedAt'] ?? record['lastModified'])! as int) > cutoff;
+
+  /// Sets the totals of [partition] to what its records add up to. A total changes in
+  /// the transaction of its record, so it is only ever wrong in a damaged database
+  /// (what [check] reports). One transaction over the whole partition: writers wait
+  /// for it, which is the price of an answer that is exact.
+  Future<void> recountTotals(String partition) async {
     final txn = _database.transaction([
       recordsStore,
       totalsStore,
     ], idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
-    final existing = await records.getAll(_prefixRange(partition, ''));
-    var kept = 0;
-    var dropped = 0;
-    var added = 0;
-    var restored = 0;
     var bytes = 0;
     var count = 0;
-    final seen = <String>{};
-    for (final raw in existing) {
-      final record = Map<String, Object?>.of(_asMap(raw));
-      final key = record['key']! as String;
-      final file = files[key];
-      final recent =
-          ((record['committedAt'] ?? record['lastModified'])! as int) > cutoff;
-      seen.add(key);
-      if (file == null && !recent) {
-        await records.delete([partition, key]);
-        dropped++;
-        continue;
-      }
-      if (file != null && !recent && record['size'] != file.size) {
-        // The bytes are the truth about size and time, whatever the record says.
-        record['size'] = file.size;
-        record['lastModified'] = file.modified.toUtc().microsecondsSinceEpoch;
-        _setUse(
-          record,
-          record['lastAccessed'] as int?,
-          record['accessCount']! as int,
-        );
-        await records.put(record);
-      }
-      kept++;
-      bytes += record['size']! as int;
-      count++;
-    }
-    for (final file in files.values) {
-      if (seen.contains(file.key)) continue;
-      if (file.modified.toUtc().microsecondsSinceEpoch > cutoff) continue;
-      // What the bytes do not say comes from the snapshot, for the same object only.
-      final before = snapshot?.recordOf(partition, file.key);
-      final same = before != null && before.size == file.size;
-      if (same) restored++;
-      await records.put(
-        _toRecord(
-          partition,
-          ObjectInfo(
-            key: file.key,
-            size: file.size,
-            lastModified: file.modified,
-            contentType: same ? before.contentType : null,
-            metadata: same
-                ? {
-                    ...before.metadata,
-                    if (before.lastAccessed != null)
-                      _accessedAtKey: '${before.lastAccessed}',
-                    if (before.accessCount > 0)
-                      _accessCountKey: '${before.accessCount}',
-                  }
-                : const {},
-          ),
+    String? after;
+    while (true) {
+      final rows = await records.getAll(
+        KeyRange.bound(
+          [partition, after ?? ''],
+          [partition, '￿'],
+          after != null,
         ),
+        rebuildPageSize,
       );
-      added++;
-      bytes += file.size;
-      count++;
+      for (final record in rows.map(_asMap)) {
+        bytes += record['size']! as int;
+        count++;
+      }
+      if (rows.length < rebuildPageSize) break;
+      after = _asMap(rows.last)['key']! as String;
     }
     await txn.objectStore(totalsStore).put({
       'partition': partition,
@@ -554,12 +896,6 @@ class IdbFileMetadataStore implements FileMetadataStore {
       'count': count,
     });
     await txn.completed;
-    return RebuildReport(
-      kept: kept,
-      added: added,
-      dropped: dropped,
-      restored: restored,
-    );
   }
 
   // ── Helpers ────────────────────────────────────────────────────────────────
@@ -592,7 +928,11 @@ class IdbFileMetadataStore implements FileMetadataStore {
 
   /// The record of [info]: its fields, and the two use fields taken out of its
   /// metadata, where a copy of an object carries them.
-  Map<String, Object?> _toRecord(String partition, ObjectInfo info) {
+  Map<String, Object?> _toRecord(
+    String partition,
+    ObjectInfo info, {
+    String? staged,
+  }) {
     final metadata = Map<String, String>.of(info.metadata);
     final accessedAt = int.tryParse(metadata.remove(_accessedAtKey) ?? '');
     final accessCount =
@@ -610,6 +950,8 @@ class IdbFileMetadataStore implements FileMetadataStore {
     };
     final contentType = info.contentType;
     if (contentType != null) record['contentType'] = contentType;
+    // The staged object that holds the bytes until it is promoted to the key.
+    if (staged != null) record['staged'] = staged;
     _setUse(record, accessedAt, accessCount);
     return record;
   }

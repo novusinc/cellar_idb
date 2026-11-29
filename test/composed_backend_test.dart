@@ -10,6 +10,7 @@ import 'package:test/test.dart';
 
 import 'support/engines.dart';
 import 'support/engines_io.dart';
+import 'support/in_step.dart';
 
 Uint8List bytes(int n, [int seed = 0]) =>
     Uint8List.fromList(List.generate(n, (i) => (i + seed) & 0xff));
@@ -27,36 +28,53 @@ class CountingLists extends ForwardingBackend {
   }
 }
 
+/// Counts the listings of the files, which nothing but a rebuild may ask for.
+class CountingData extends FileDataStore {
+  CountingData(super.baseDir);
+
+  int lists = 0;
+
+  @override
+  Future<List<DataEntry>> list(String prefix) {
+    lists++;
+    return super.list(prefix);
+  }
+}
+
 void main() {
   forEachEngine((engine) {
     late IdbFactory factory;
     late Future<void> Function() cleanUp;
     late Directory dir;
     late IdbFileMetadataStore metadata;
-    late FileDataStore data;
+    late CountingData data;
     late ComposedBackend backend;
+    final lost = <String>[];
     var clock = DateTime.now().toUtc();
 
     setUp(() async {
       (factory, cleanUp) = await engine.create();
       dir = await Directory.systemTemp.createTemp('cellar_idb_data_');
       clock = DateTime.now().toUtc();
+      lost.clear();
       metadata = await IdbFileMetadataStore.open(
         factory,
         'meta.db',
         now: () => clock,
         useWindow: Duration.zero,
       );
-      data = FileDataStore(dir.path);
-      backend = ComposedBackend(
+      data = CountingData(dir.path);
+      backend = await ComposedBackend.open(
         partition: 'files',
         data: data,
         metadata: metadata,
         now: () => clock,
+        onLost: lost.add,
       );
     });
 
     tearDown(() async {
+      await backend.dispose();
       await metadata.close();
       await cleanUp();
       await dir.delete(recursive: true);
@@ -68,7 +86,7 @@ void main() {
 
     group('what a write leaves', () {
       test(
-        'is the bytes in the data store and one record that describes them',
+        'is the bytes at the key, one record that describes them, and nothing staged or owed',
         () async {
           await backend.write(
             'a/b',
@@ -81,20 +99,25 @@ void main() {
           expect(info.contentType, 'image/png');
           expect(info.metadata, {'k': 'v'});
           expect(info.lastModified, (await data.stat('a/b'))!.modified);
-          expect(await metadata.totalBytes(partition: 'files'), 100);
+          await backend.dispose();
+          await expectInStep(data, metadata);
         },
       );
 
-      test('an overwrite changes the record and the total', () async {
-        await backend.write('k', bytes(100));
-        await backend.write('k', bytes(30));
-        expect((await backend.head('k'))!.size, 30);
-        expect(await metadata.totalBytes(partition: 'files'), 30);
-        expect(await metadata.count('files'), 1);
-      });
+      test(
+        'an overwrite changes the bytes, the record and the total',
+        () async {
+          await backend.write('k', bytes(100));
+          await backend.write('k', bytes(30, 5));
+          expect(await backend.read('k'), bytes(30, 5));
+          expect((await backend.head('k'))!.size, 30);
+          expect(await metadata.totalBytes(partition: 'files'), 30);
+          expect(await metadata.count('files'), 1);
+        },
+      );
 
       test(
-        'a stream that fails leaves the previous object and its record',
+        'a stream that fails leaves the previous object, its record, and nothing staged',
         () async {
           await backend.write('k', bytes(10));
           final failing = Stream<List<int>>.fromFutures([
@@ -107,7 +130,20 @@ void main() {
           );
           expect(await backend.read('k'), bytes(10));
           expect((await backend.head('k'))!.size, 10);
-          expect(await metadata.totalBytes(partition: 'files'), 10);
+          await backend.dispose();
+          await expectInStep(data, metadata);
+        },
+      );
+
+      test(
+        'a key that is not one is refused before anything is staged',
+        () async {
+          await expectLater(
+            backend.write('../up', bytes(1)),
+            throwsA(isA<InvalidKeyError>()),
+          );
+          expect(await data.listStaged(), isEmpty);
+          expect(await metadata.count('files'), 0);
         },
       );
 
@@ -126,54 +162,123 @@ void main() {
         expect((await backend.head('imported'))!.contentType, 'video/mp4');
         expect(await backend.read('imported'), bytes(64));
       });
+
+      test('writing never lists the files', () async {
+        for (var i = 0; i < 5; i++) {
+          await backend.write('k$i', bytes(10));
+        }
+        await backend.write('k0', bytes(20));
+        await backend.delete('k1');
+        expect(data.lists, 0);
+      });
     });
 
-    group('the record is the commit', () {
-      test(
-        'a file with no record is not an object until a reconcile adopts it',
-        () async {
-          await data.write('orphan', bytes(20));
-          expect(await backend.exists('orphan'), isFalse);
-          expect(await backend.list(''), isEmpty);
-          expect(await metadata.totalBytes(partition: 'files'), 0);
-          clock = clock.add(const Duration(hours: 1));
-          await backend.reconcile('');
-          expect(await backend.exists('orphan'), isTrue);
-          expect(await metadata.totalBytes(partition: 'files'), 20);
-        },
-      );
-
-      test('a record whose file is gone is dropped by a reconcile', () async {
-        await backend.write('a', bytes(10));
-        await backend.write('b', bytes(10));
-        await data.delete('a');
-        clock = clock.add(const Duration(hours: 1));
-        await backend.reconcile('');
-        expect(await backend.exists('a'), isFalse);
-        expect(await backend.exists('b'), isTrue);
-        expect(await metadata.totalBytes(partition: 'files'), 10);
+    group('delete', () {
+      test('removes the record and the bytes', () async {
+        await backend.write('k', bytes(10));
+        await backend.delete('k');
+        expect(await backend.exists('k'), isFalse);
+        expect(await data.exists('k'), isFalse);
+        await backend.delete('k');
+        await backend.dispose();
+        await expectInStep(data, metadata);
       });
 
       test(
-        'a delete takes the record first, so a crash after it leaves an orphan, not a record without a file',
+        'deletePrefix removes both halves of what matches, and only that',
         () async {
-          await backend.write('k', bytes(10));
-          await backend.delete('k');
-          expect(await backend.exists('k'), isFalse);
-          expect(await data.exists('k'), isFalse);
-          expect(await metadata.totalBytes(partition: 'files'), 0);
+          await backend.write('a/1', bytes(1));
+          await backend.write('a/2', bytes(2));
+          await backend.write('ab', bytes(4));
+          await backend.write('b/1', bytes(8));
+          await backend.deletePrefix('a/');
+          expect((await backend.list('')).map((i) => i.key).toSet(), {
+            'ab',
+            'b/1',
+          });
+          await backend.deletePrefix('a');
+          expect((await backend.list('')).map((i) => i.key), ['b/1']);
+          await backend.dispose();
+          await expectInStep(data, metadata);
+        },
+      );
+    });
+
+    group('operations at once', () {
+      test(
+        'a prefix delete and a write under it, in either order, end in step',
+        () async {
+          for (var round = 0; round < 10; round++) {
+            await backend.write('a/old', bytes(5));
+            await Future.wait([
+              backend.deletePrefix('a/'),
+              backend.write('a/new', bytes(7, round)),
+            ]);
+            final present = await backend.exists('a/new');
+            if (present) expect(await backend.read('a/new'), bytes(7, round));
+            expect(await backend.exists('a/old'), isFalse);
+            expect(await data.exists('a/new'), present);
+            expect(await data.exists('a/old'), isFalse);
+            await backend.deletePrefix('');
+          }
         },
       );
 
-      test('deletePrefix removes both halves of what matches', () async {
-        await backend.write('a/1', bytes(1));
-        await backend.write('a/2', bytes(2));
-        await backend.write('b/1', bytes(4));
-        await backend.deletePrefix('a/');
-        expect((await backend.list('')).map((i) => i.key), ['b/1']);
-        expect(await data.list(''), hasLength(1));
-        expect(await metadata.totalBytes(partition: 'files'), 4);
-      });
+      test(
+        'writes, overwrites, deletes and copies of a few keys, all at once',
+        () async {
+          var version = 0;
+          Uint8List content(int v) => bytes(10 + v % 50, v);
+          for (var round = 0; round < 20; round++) {
+            final work = <Future<void>>[];
+            for (var i = 0; i < 12; i++) {
+              final key = 'k${(round * 7 + i * 3) % 5}';
+              final v = ++version;
+              switch ((round + i) % 4) {
+                case 0 || 1:
+                  work.add(
+                    backend.write(
+                      key,
+                      content(v),
+                      WriteOptions(metadata: {'v': '$v'}),
+                    ),
+                  );
+                case 2:
+                  work.add(backend.delete(key));
+                default:
+                  work.add(
+                    backend
+                        .copy(key, 'copy-$key')
+                        .catchError(
+                          (Object _) {},
+                          test: (e) => e is FileNotFoundError,
+                        ),
+                  );
+              }
+            }
+            await Future.wait(work);
+          }
+          // Whatever order they landed in, each object's bytes are those of its record.
+          for (final info in await backend.list('')) {
+            final v = int.parse(info.metadata['v']!);
+            expect(await backend.read(info.key), content(v), reason: info.key);
+          }
+          await backend.dispose();
+          await expectInStep(data, metadata);
+        },
+      );
+
+      test(
+        'a read asked for during a write sees one object whole, never a mixture',
+        () async {
+          await backend.write('k', bytes(10, 1));
+          final write = backend.write('k', bytes(20, 2));
+          final read = backend.read('k');
+          await write;
+          expect(await read, anyOf(equals(bytes(10, 1)), equals(bytes(20, 2))));
+          expect(await backend.read('k'), bytes(20, 2));
+        },
+      );
     });
 
     group('copy and metadata', () {
@@ -221,6 +326,7 @@ void main() {
           expect(info.metadata['b'], '2');
           expect(info.metadata.containsKey('a'), isFalse);
           expect(info.metadata['cellar.accessCount'], '1');
+          expect(await backend.read('k'), bytes(10));
         },
       );
 
@@ -263,6 +369,74 @@ void main() {
           );
           await settleUses();
           expect(await metadata.count('files'), 0);
+          expect(lost, isEmpty);
+        },
+      );
+    });
+
+    group('files changed from outside the cache', () {
+      test('a read that finds no file drops the record, and says so', () async {
+        await backend.write('a', bytes(10));
+        await backend.write('b', bytes(10));
+        await data.delete('a');
+        await expectLater(backend.read('a'), throwsA(isA<FileNotFoundError>()));
+        expect(await backend.exists('a'), isFalse);
+        expect(lost, ['a']);
+        expect(await metadata.totalBytes(partition: 'files'), 10);
+        await backend.dispose();
+        await expectInStep(data, metadata);
+      });
+
+      test('a stream read that finds no file does the same', () async {
+        await backend.write('a', bytes(10));
+        await data.delete('a');
+        await expectLater(
+          backend.readStream('a').drain<void>(),
+          throwsA(isA<FileNotFoundError>()),
+        );
+        expect(await backend.exists('a'), isFalse);
+      });
+
+      test(
+        'the timed pass notices a purge from the oldest records, and checks the rest',
+        () async {
+          for (var i = 0; i < 40; i++) {
+            await backend.write('k$i', bytes(10));
+          }
+          // The OS clears the folder: every file goes, behind the cache's back.
+          await data.deletePrefix('');
+          clock = clock.add(const Duration(hours: 1));
+          await backend.reconcile('');
+          expect(await backend.list(''), isEmpty);
+          expect(await metadata.totalBytes(partition: 'files'), 0);
+          expect(lost, isNotEmpty);
+        },
+      );
+
+      test('the timed pass of a healthy partition lists nothing', () async {
+        for (var i = 0; i < 40; i++) {
+          await backend.write('k$i', bytes(10));
+        }
+        clock = clock.add(const Duration(hours: 1));
+        await backend.reconcile('');
+        expect(data.lists, 0);
+        expect(await backend.list(''), hasLength(40));
+      });
+
+      test(
+        'a file put at a key behind the cache\'s back is not an object until a rebuild adopts it',
+        () async {
+          await data.write('orphan', bytes(20));
+          expect(await backend.exists('orphan'), isFalse);
+          expect(await backend.list(''), isEmpty);
+          clock = clock.add(const Duration(hours: 1));
+          await metadata.rebuild(
+            'files',
+            Stream.fromIterable(await data.list('')),
+          );
+          expect(await backend.exists('orphan'), isTrue);
+          expect(await backend.read('orphan'), bytes(20));
+          expect(await metadata.totalBytes(partition: 'files'), 20);
         },
       );
     });
@@ -283,12 +457,13 @@ void main() {
       test(
         'with a key prefix, the whole partition is exactly that prefix',
         () async {
-          final prefixed = ComposedBackend(
+          final prefixed = await ComposedBackend.open(
             partition: 'files',
             data: data,
             metadata: metadata,
             keyPrefix: 'user/u1/',
           );
+          addTearDown(prefixed.dispose);
           await prefixed.write('user/u1/a', bytes(5));
           await prefixed.write('user/u1/b', bytes(6));
           expect(await prefixed.bytesUnder('user/u1/'), 11);
@@ -303,7 +478,6 @@ void main() {
 
       test('candidates come in the named order, a page at a time', () async {
         for (var i = 0; i < 5; i++) {
-          clock = clock.add(const Duration(seconds: 1));
           await backend.write('k$i', bytes(1));
           // Written in order; the real clock is what the data store stamps.
           await Future<void>.delayed(const Duration(milliseconds: 5));
@@ -349,12 +523,13 @@ void main() {
         'a listener that throws does not fail the write, and is reported',
         () async {
           final errors = <Object>[];
-          final reporting = ComposedBackend(
+          final reporting = await ComposedBackend.open(
             partition: 'files',
             data: data,
             metadata: metadata,
             onError: (error, _) => errors.add(error),
           );
+          addTearDown(reporting.dispose);
           reporting.addGrowthListener('', (_) => throw StateError('listener'));
           await reporting.write('a', bytes(1));
           expect(await reporting.exists('a'), isTrue);
@@ -419,6 +594,7 @@ void main() {
             0,
             reason: 'a database is asked, not listed',
           );
+          expect(data.lists, 0, reason: 'and the files are never listed');
           // What was evicted is gone from the bytes too.
           expect(await data.exists('k1'), isFalse);
           await cellar.close();

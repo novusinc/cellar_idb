@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cellar/cellar.dart' show EvictionOrder, EvictionPolicy;
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/cellar_idb.dart';
@@ -608,6 +610,303 @@ void runStoreBattery(Engine engine) {
         );
         expect(await store.totalBytes(partition: 'files'), 0);
       });
+    });
+
+    group('the journal of file operations', () {
+      test(
+        'commitStaged writes the record, the total and a note, together',
+        () async {
+          final note = await store.commitStaged(
+            'files',
+            info('k', size: 10, contentType: 'a/b', metadata: {'m': '1'}),
+            staged: '1-abc',
+          );
+          final entry = (await store.entry('files', 'k'))!;
+          expect(entry.staged, '1-abc');
+          expect(entry.info.size, 10);
+          expect(entry.info.contentType, 'a/b');
+          expect(entry.info.metadata, {'m': '1'});
+          expect(await store.totalBytes(partition: 'files'), 10);
+          final owed = await store.owedOperations('files');
+          expect(owed.single.id, note);
+          expect(owed.single.key, 'k');
+          expect(owed.single.prefix, isNull);
+        },
+      );
+
+      test('an overwrite changes the staged object the record names', () async {
+        await store.commitStaged('files', info('k', size: 10), staged: '1-a');
+        await store.commitStaged('files', info('k', size: 30), staged: '2-b');
+        expect((await store.entry('files', 'k'))!.staged, '2-b');
+        expect(await store.totalBytes(partition: 'files'), 30);
+        expect(await store.count('files'), 1);
+        expect(await store.owedOperations('files'), hasLength(2));
+      });
+
+      test('a record made without staged bytes names none', () async {
+        await store.commit('files', info('k'));
+        expect((await store.entry('files', 'k'))!.staged, isNull);
+        expect(await store.entry('files', 'nope'), isNull);
+        expect(await store.owedOperations('files'), isEmpty);
+      });
+
+      test(
+        'removeLogged removes the record and notes the key; none, no note',
+        () async {
+          await store.commitStaged('files', info('k', size: 10), staged: '1-a');
+          await store.clearOperations([
+            for (final op in await store.owedOperations('files')) op.id,
+          ]);
+          final note = await store.removeLogged('files', 'k');
+          expect(note, isNotNull);
+          expect(await store.get('files', 'k'), isNull);
+          expect(await store.totalBytes(partition: 'files'), 0);
+          expect((await store.owedOperations('files')).single.key, 'k');
+          expect(await store.removeLogged('files', 'k'), isNull);
+          expect(await store.owedOperations('files'), hasLength(1));
+        },
+      );
+
+      test(
+        'removePrefixLogged removes what matches and notes the prefix',
+        () async {
+          await store.commit('files', info('a/1', size: 1));
+          await store.commit('files', info('a/2', size: 2));
+          await store.commit('files', info('b/1', size: 4));
+          final note = await store.removePrefixLogged('files', 'a/');
+          expect(note, isNotNull);
+          expect((await store.list('files', '')).map((i) => i.key), ['b/1']);
+          expect(await store.totalBytes(partition: 'files'), 4);
+          final owed = (await store.owedOperations('files')).single;
+          expect(owed.prefix, 'a/');
+          expect(owed.key, isNull);
+          expect(await store.removePrefixLogged('files', 'zzz'), isNull);
+        },
+      );
+
+      test(
+        'notes are oldest first, of one partition, and can be asked for by age',
+        () async {
+          now = at(0);
+          final first = await store.commitStaged(
+            'files',
+            info('a'),
+            staged: '1-a',
+          );
+          now = at(100);
+          final second = await store.commitStaged(
+            'files',
+            info('b'),
+            staged: '2-b',
+          );
+          await store.commitStaged('other', info('c'), staged: '3-c');
+          expect((await store.owedOperations('files')).map((o) => o.id), [
+            first,
+            second,
+          ]);
+          expect(
+            (await store.owedOperations(
+              'files',
+              before: at(50),
+            )).map((o) => o.id),
+            [first],
+          );
+          expect(await store.owedOperations('other'), hasLength(1));
+          expect(await store.owedOperations('none'), isEmpty);
+        },
+      );
+
+      test(
+        'clearOperations clears the notes it is given and no others',
+        () async {
+          final a = await store.commitStaged('files', info('a'), staged: '1-a');
+          final b = await store.commitStaged('files', info('b'), staged: '2-b');
+          await store.clearOperations([a]);
+          expect((await store.owedOperations('files')).single.id, b);
+          await store.clearOperations([a, b, 999]);
+          await store.clearOperations([]);
+          expect(await store.owedOperations('files'), isEmpty);
+        },
+      );
+
+      test(
+        'isOwed is true for a noted key and for a key under a noted prefix',
+        () async {
+          await store.commitStaged('files', info('k'), staged: '1-a');
+          await store.commit('files', info('p/1'));
+          await store.removePrefixLogged('files', 'p/');
+          expect(await store.isOwed('files', 'k'), isTrue);
+          expect(await store.isOwed('files', 'p/9'), isTrue);
+          expect(await store.isOwed('files', 'q'), isFalse);
+          expect(await store.isOwed('other', 'k'), isFalse);
+        },
+      );
+
+      test(
+        'stagedUnder says which staged object each record under a prefix names',
+        () async {
+          await store.commitStaged('files', info('a/1'), staged: '1-a');
+          await store.commit('files', info('a/2'));
+          await store.commitStaged('files', info('b/1'), staged: '2-b');
+          expect(await store.stagedUnder('files', 'a/'), {
+            'a/1': '1-a',
+            'a/2': null,
+          });
+          expect(await store.stagedUnder('files', 'zzz'), isEmpty);
+        },
+      );
+
+      test(
+        'replaceMetadata replaces the content type and metadata, and nothing else',
+        () async {
+          await store.commitStaged(
+            'files',
+            info(
+              'k',
+              size: 10,
+              written: 5,
+              contentType: 'a/b',
+              metadata: {'a': '1'},
+            ),
+            staged: '1-a',
+          );
+          await store.noteUse('files', 'k', at(100));
+          await store.replaceMetadata('files', 'k', metadata: {'b': '2'});
+          final entry = (await store.entry('files', 'k'))!;
+          expect(entry.staged, '1-a');
+          expect(entry.info.size, 10);
+          expect(entry.info.lastModified, at(5));
+          expect(entry.info.contentType, isNull);
+          expect(entry.info.metadata['b'], '2');
+          expect(entry.info.metadata.containsKey('a'), isFalse);
+          expect(entry.info.metadata['cellar.accessCount'], '1');
+          await expectLater(
+            store.replaceMetadata('files', 'nope'),
+            throwsA(isA<FileNotFoundError>()),
+          );
+        },
+      );
+
+      test(
+        'a use and a patch keep the staged object the record names',
+        () async {
+          await store.commitStaged(
+            'files',
+            info('k', written: 1),
+            staged: '1-a',
+          );
+          await store.noteUse('files', 'k', at(100));
+          await store.patch('files', 'k', {'x': 'y'});
+          expect((await store.entry('files', 'k'))!.staged, '1-a');
+        },
+      );
+    });
+
+    group('rebuild, in pages', () {
+      DataEntry file(String key, int size) =>
+          DataEntry(key: key, size: size, modified: at(0));
+
+      test(
+        'more files than a page are all given records, and the totals follow',
+        () async {
+          final n = IdbFileMetadataStore.rebuildPageSize * 2 + 37;
+          now = at(3600);
+          final report = await store.rebuild(
+            'files',
+            Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
+          );
+          expect(report, RebuildReport(added: n));
+          expect(await store.count('files'), n);
+          expect(await store.totalBytes(partition: 'files'), n * 3);
+          expect(await store.check(), isEmpty);
+        },
+      );
+
+      test(
+        'more records than a page whose files are gone are all dropped',
+        () async {
+          final n = IdbFileMetadataStore.rebuildPageSize * 2 + 37;
+          now = at(3600);
+          await store.rebuild(
+            'files',
+            Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
+          );
+          now = at(7200);
+          final report = await store.rebuild(
+            'files',
+            Stream.fromIterable([file('k0', 3), file('k1', 3)]),
+          );
+          expect(report, RebuildReport(kept: 2, dropped: n - 2));
+          expect(await store.count('files'), 2);
+          expect(await store.totalBytes(partition: 'files'), 6);
+        },
+      );
+
+      test('the store answers while a rebuild runs', () async {
+        final n = IdbFileMetadataStore.rebuildPageSize * 4;
+        now = at(3600);
+        var answered = 0;
+        final rebuild = store.rebuild(
+          'files',
+          Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
+        );
+        var done = false;
+        unawaited(rebuild.whenComplete(() => done = true));
+        while (!done) {
+          await store.totalBytes(partition: 'files');
+          answered++;
+        }
+        await rebuild;
+        expect(answered, greaterThan(2), reason: 'between its pages');
+        expect(await store.count('files'), n);
+      });
+
+      test('a key the journal owes an operation for is left alone', () async {
+        // A delete whose file is still to go: the record is gone, the file is listed.
+        now = at(0);
+        await store.commit('files', info('deleting', size: 5));
+        await store.removeLogged('files', 'deleting');
+        // And a write whose bytes are not in place yet: the record is there, the file
+        // at the key is the old one, of another size.
+        await store.commit('files', info('writing', size: 5));
+        await store.commitStaged(
+          'files',
+          info('writing', size: 9),
+          staged: '1-a',
+        );
+        now = at(3600);
+        final report = await store.rebuild(
+          'files',
+          Stream.fromIterable([file('deleting', 5), file('writing', 5)]),
+        );
+        expect(report, const RebuildReport(kept: 1));
+        expect(await store.get('files', 'deleting'), isNull);
+        expect((await store.get('files', 'writing'))!.size, 9);
+      });
+
+      test(
+        'recountTotals sets a total that is wrong to what the records add up to',
+        () async {
+          for (var i = 0; i < 5; i++) {
+            await store.commit('files', info('k$i', size: 10));
+          }
+          final txn = store.database.transaction(
+            IdbFileMetadataStore.totalsStore,
+            idbModeReadWrite,
+          );
+          await txn.objectStore(IdbFileMetadataStore.totalsStore).put({
+            'partition': 'files',
+            'bytes': 1,
+            'count': 99,
+          });
+          await txn.completed;
+          expect(await store.check(), isNotEmpty);
+          await store.recountTotals('files');
+          expect(await store.totalBytes(partition: 'files'), 50);
+          expect(await store.count('files'), 5);
+          expect(await store.check(), isEmpty);
+        },
+      );
     });
 
     group('upgrade', () {
