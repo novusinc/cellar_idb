@@ -80,15 +80,18 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
     required String staged,
   });
 
-  /// Removes the record of [key] in [partition], takes its size off the total, and
-  /// notes that the key's file is owed. One transaction. Returns the note's id, or null
-  /// when there was no record (and so no file to remove).
-  Future<int?> removeLogged(String partition, String key);
+  /// Removes the record of [key] in [partition], if there is one, takes its size off
+  /// the total, and notes that the key's file is owed. One transaction. Returns the
+  /// note's id. The note is written even with no record: a file may be at the key with
+  /// none (put there from outside, or one whose record a rebuild has not brought back
+  /// yet), and after a delete nothing is at the key.
+  Future<int> removeLogged(String partition, String key);
 
   /// Removes the records of [partition] whose key starts with [prefix], takes their
   /// sizes off the total, and notes that the files under the prefix are owed. One
-  /// transaction. Returns the note's id, or null when there was no such record.
-  Future<int?> removePrefixLogged(String partition, String prefix);
+  /// transaction. Returns the note's id, written even with no such record (as for
+  /// [removeLogged]).
+  Future<int> removePrefixLogged(String partition, String prefix);
 
   /// The record of [key] in [partition] and the staged object it names, or null.
   Future<JournalEntry?> entry(String partition, String key);
@@ -130,17 +133,26 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   Future<void> clearOperations(Iterable<int> ids);
 
   /// Brings the records of [partition] into line with its files, [dataListing], which
-  /// must be **in the order of the keys**. In pages that write at most [pageSize]
-  /// records, each its own transaction, with [pause] between them; how far it got is written down with each
-  /// page, so a rebuild that is cut short takes up where it stopped the next time.
-  /// [stop], asked between pages, ends this run early. The report is of the whole
-  /// rebuild, every run of it.
+  /// must be **in the order of the keys** and **taken after the rebuild became
+  /// pending** (the database is new, or [markRebuildNeeded] was called). It changes only
+  /// what differs, and leaves alone every key the cache changed while the rebuild was
+  /// pending and every key with a file operation owed: the journal keeps those in step,
+  /// and the listing may be older than they are. In pages that write at most [pageSize]
+  /// records, each its own transaction, with [pause] between them; how far it got is
+  /// written down with each page, so a rebuild that is cut short takes up where it
+  /// stopped the next time. [stop], asked between pages, ends this run early. A
+  /// partition that is in line is left as it is. One runner at a time, across every
+  /// connection to the database; with [takeOver], a lease another runner left is taken
+  /// all the same, for a caller that knows no other runner is alive (one process owns
+  /// the database, and the last one was killed). The report is of the whole rebuild,
+  /// every run of it.
   @override
   Future<RebuildReport> rebuild(
     String partition,
     Stream<DataEntry> dataListing, {
     Duration pause,
     int pageSize,
+    bool takeOver,
     bool Function()? stop,
     void Function(RebuildState state)? onProgress,
   });
@@ -151,20 +163,34 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   Future<RebuildState> rebuildState(String partition);
 
   /// Says that the records of [partition] may no longer match its files (some were
-  /// removed from outside), so that its next rebuild starts from the beginning.
+  /// removed from outside), so that its next rebuild starts from the beginning. From
+  /// then until the rebuild is done, the store notes every key the cache changes. Call
+  /// it before the listing for the rebuild is taken.
   Future<void> markRebuildNeeded(String partition);
 
-  /// Makes a record for the file [file] of [partition], if it has none and nothing is
-  /// owed for its key, taking from the latest snapshot what the bytes do not say.
-  /// Returns whether it did. For a lookup that arrives before a rebuild has reached
-  /// the key: the object is there, and only its record was lost.
+  /// Makes a record for the file [file] of [partition], if it has none, its rebuild is
+  /// pending, and the cache has not changed the key since (nor owes it a file
+  /// operation), taking from the latest snapshot what the bytes do not say. Returns
+  /// whether it did. For a lookup that arrives before a rebuild has reached the key:
+  /// the object is there, and only its record was lost. [file] must have been looked at
+  /// after the rebuild became pending.
   Future<bool> adopt(String partition, DataEntry file);
 }
+
+/// How long a rebuild's runner holds the partition after its last page: another
+/// connection to the database (a tab, a process) takes the rebuild over only once this
+/// has passed with no page written, which is what a runner that was killed leaves.
+const Duration rebuildLease = Duration(seconds: 30);
 
 /// Where a partition's rebuild stands.
 class RebuildState {
   /// A state.
-  const RebuildState({required this.done, this.cursor, required this.soFar});
+  const RebuildState({
+    required this.done,
+    this.cursor,
+    this.heldElsewhere = false,
+    required this.soFar,
+  });
 
   /// Whether the records of the partition have been brought into line with its files
   /// since this database was made (or since they were last said to need it).
@@ -174,9 +200,15 @@ class RebuildState {
   /// keys, or null when it has not begun. The next run takes up after it.
   final String? cursor;
 
+  /// Whether another connection to the database (another tab, another process) is
+  /// running the rebuild: it wrote a page less than a lease ago.
+  final bool heldElsewhere;
+
   /// What the rebuild has done so far, over every run of it.
   final RebuildReport soFar;
 
   @override
-  String toString() => 'RebuildState(done: $done, cursor: $cursor, $soFar)';
+  String toString() =>
+      'RebuildState(done: $done, cursor: $cursor, '
+      '${heldElsewhere ? 'held elsewhere, ' : ''}$soFar)';
 }

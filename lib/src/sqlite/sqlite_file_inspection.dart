@@ -69,6 +69,7 @@ Future<SqliteFileInspection> inspectSqliteFile(
   if (!File(path).existsSync()) {
     return const SqliteFileInspection(SqliteFileState.missing);
   }
+  if (File('$path-journal').existsSync()) await _rollBack(factory, path);
   Database? database;
   try {
     database = await factory.openDatabase(
@@ -124,6 +125,30 @@ Future<SqliteFileInspection> inspectSqliteFile(
     return SqliteFileInspection(SqliteFileState.ok, internalVersion: version);
   } catch (error) {
     return SqliteFileInspection(SqliteFileState.notADatabase, detail: '$error');
+  } finally {
+    await database?.close();
+  }
+}
+
+/// Lets SQLite roll back the transaction a killed process left in the middle.
+///
+/// Such a process leaves its rollback journal ("hot"), and only a connection that may
+/// write can roll it back: read only, every read fails with `SQLITE_READONLY_ROLLBACK`
+/// (776), and the file would be taken for one that is not a database and set aside
+/// (found by the kill tests). Rolling back is SQLite's own recovery, what any open
+/// does; this opens the file with plain sqflite, which does nothing else (no version,
+/// no hook), and reads one value. A file that is not a database fails here as it would
+/// have anyway, and the inspection that follows says so.
+Future<void> _rollBack(DatabaseFactory factory, String path) async {
+  Database? database;
+  try {
+    database = await factory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    await database.rawQuery('PRAGMA user_version');
+  } catch (_) {
+    // The inspection that follows finds out what it is.
   } finally {
     await database?.close();
   }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show Random;
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart';
@@ -29,8 +30,11 @@ const int _maxInt = 9007199254740991;
 /// file operations that are owed (see [JournaledMetadataStore]): a row is written in
 /// the transaction that changes a record and cleared when the file has caught up, so it
 /// is nearly always empty. `rebuilds` holds one row per partition: whether its records
-/// have been checked against its files since this database was made, and how far a
-/// rebuild that is not finished has got.
+/// have been checked against its files since this database was made, how far a
+/// rebuild that is not finished has got, and which runner holds it. `changed` holds,
+/// while a partition's rebuild is pending, the keys the cache has changed since it
+/// became pending: what the rebuild must leave alone, because its listing of the files
+/// may be from before (see [rebuild]). It is empty when no rebuild is pending.
 ///
 /// **Times are whole microseconds** since the epoch, as numbers, not dates.
 ///
@@ -46,22 +50,19 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// [createSchema].
   ///
   /// [useWindow] is how long [noteUse] ignores a second use of one object: a screen that
-  /// shows an image a hundred times writes it once. [rebuildGrace] is how recently a
-  /// file or a record must have been written for [rebuild] to leave it alone, since a
-  /// write in progress has the one and not yet the other. [onError] is told of a use
-  /// that could not be recorded, which never reaches the reader.
+  /// shows an image a hundred times writes it once. [onError] is told of a use that
+  /// could not be recorded, which never reaches the reader.
   IdbFileMetadataStore(
     this._database, {
     DateTime Function()? now,
     this._useWindow = const Duration(minutes: 1),
-    this._rebuildGrace = const Duration(minutes: 1),
     this._onError,
   }) : _now = now ?? DateTime.now;
 
   /// The version of the database layout. A new index or store is a new version,
   /// created in [createSchema], which the database runs by itself on the first open at
-  /// the higher version and which keeps every record.
-  static const int schemaVersion = 1;
+  /// the higher version and which keeps every record. Version 2 added [changedStore].
+  static const int schemaVersion = 2;
 
   /// The object store of the records.
   static const String recordsStore = 'records';
@@ -74,6 +75,19 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
 
   /// The object store of where each partition's rebuild stands.
   static const String rebuildsStore = 'rebuilds';
+
+  /// The object store of the keys the cache changed while their partition's rebuild
+  /// was pending, under `[partition, key]`.
+  static const String changedStore = 'changed';
+
+  /// The stores a journaled change writes in its one transaction.
+  static const List<String> _journalStores = [
+    recordsStore,
+    totalsStore,
+    operationsStore,
+    rebuildsStore,
+    changedStore,
+  ];
 
   /// The index of the order of writing: `[partition, lastModified]`.
   static const String byModified = 'byModified';
@@ -93,7 +107,6 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     String name, {
     DateTime Function()? now,
     Duration useWindow = const Duration(minutes: 1),
-    Duration rebuildGrace = const Duration(minutes: 1),
     void Function(Object error, StackTrace stackTrace)? onError,
   }) async {
     final database = await factory.open(
@@ -105,7 +118,6 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       database,
       now: now,
       useWindow: useWindow,
-      rebuildGrace: rebuildGrace,
       onError: onError,
     );
   }
@@ -132,13 +144,27 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       );
       database.createObjectStore(rebuildsStore, keyPath: 'partition');
     }
+    if (event.oldVersion < 2) {
+      database.createObjectStore(changedStore, keyPath: ['partition', 'key']);
+    }
   }
 
   final Database _database;
   final DateTime Function() _now;
   final Duration _useWindow;
-  final Duration _rebuildGrace;
   final void Function(Object error, StackTrace stackTrace)? _onError;
+
+  /// Who this store is, as the holder of a rebuild's lease: another connection to the
+  /// same database (another tab, another process) has another.
+  final String _runner = _newRunnerId();
+
+  static String _newRunnerId() {
+    final random = Random.secure();
+    return [
+      for (var i = 0; i < 4; i++)
+        random.nextInt(0x10000).toRadixString(16).padLeft(4, '0'),
+    ].join();
+  }
 
   /// When each object's last use was written, for the throttle of [noteUse].
   final Map<String, DateTime> _lastNoted = {};
@@ -255,10 +281,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
 
   @override
   Future<void> commit(String partition, ObjectInfo info) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-    ], idbModeReadWrite);
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final previous = await records.getObject([partition, info.key]);
     await records.put(_toRecord(partition, info));
@@ -269,15 +292,14 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
           info.size - (previous == null ? 0 : _asMap(previous)['size'] as int),
       count: previous == null ? 1 : 0,
     );
+    // A record written by hand is a change a pending rebuild must leave alone too.
+    await _noteChangedIfPending(txn, partition, key: info.key);
     await txn.completed;
   }
 
   @override
   Future<void> remove(String partition, String key) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-    ], idbModeReadWrite);
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final previous = await records.getObject([partition, key]);
     if (previous != null) {
@@ -288,16 +310,16 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         bytes: -(_asMap(previous)['size'] as int),
         count: -1,
       );
+      // A record dropped because its file was gone: a pending rebuild whose listing
+      // still shows the file must not make the record again.
+      await _noteChangedIfPending(txn, partition, key: key);
     }
     await txn.completed;
   }
 
   @override
   Future<void> removePrefix(String partition, String prefix) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-    ], idbModeReadWrite);
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final range = _prefixRange(partition, prefix);
     final gone = await records.getAll(range);
@@ -308,6 +330,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         bytes += _asMap(row)['size'] as int;
       }
       await _addToTotals(txn, partition, bytes: -bytes, count: -gone.length);
+      await _noteChangedIfPending(txn, partition, prefix: prefix);
     }
     await txn.completed;
   }
@@ -358,11 +381,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     ObjectInfo info, {
     required String staged,
   }) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-      operationsStore,
-    ], idbModeReadWrite);
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final previous = await records.getObject([partition, info.key]);
     await records.put(_toRecord(partition, info, staged: staged));
@@ -379,15 +398,10 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   }
 
   @override
-  Future<int?> removeLogged(String partition, String key) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-      operationsStore,
-    ], idbModeReadWrite);
+  Future<int> removeLogged(String partition, String key) async {
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final previous = await records.getObject([partition, key]);
-    int? id;
     if (previous != null) {
       await records.delete([partition, key]);
       await _addToTotals(
@@ -396,23 +410,21 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         bytes: -(_asMap(previous)['size'] as int),
         count: -1,
       );
-      id = await _note(txn, partition, key: key);
     }
+    // With no record the note is written all the same: a file may be at the key
+    // with no record (put there from outside, or one whose record a rebuild has not
+    // brought back yet), and after a delete nothing is at the key.
+    final id = await _note(txn, partition, key: key);
     await txn.completed;
     return id;
   }
 
   @override
-  Future<int?> removePrefixLogged(String partition, String prefix) async {
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-      operationsStore,
-    ], idbModeReadWrite);
+  Future<int> removePrefixLogged(String partition, String prefix) async {
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     final range = _prefixRange(partition, prefix);
     final gone = await records.getAll(range);
-    int? id;
     if (gone.isNotEmpty) {
       await records.delete(range);
       var bytes = 0;
@@ -420,14 +432,16 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         bytes += _asMap(row)['size'] as int;
       }
       await _addToTotals(txn, partition, bytes: -bytes, count: -gone.length);
-      id = await _note(txn, partition, prefix: prefix);
     }
+    // As for one key: files with no record may be under the prefix.
+    final id = await _note(txn, partition, prefix: prefix);
     await txn.completed;
     return id;
   }
 
   /// Writes the note that the file of [key], or the files under [prefix], are owed,
-  /// inside [txn].
+  /// inside [txn] (which is over [_journalStores]); and, while the partition's rebuild
+  /// is pending, that the cache changed them ([_noteChanged]).
   Future<int> _note(
     Transaction txn,
     String partition, {
@@ -440,8 +454,62 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       'prefix': ?prefix,
       'at': _now().toUtc().microsecondsSinceEpoch,
     });
+    await _noteChangedIfPending(txn, partition, key: key, prefix: prefix);
     return id as int;
   }
+
+  /// [_noteChanged], inside [txn] (over [_journalStores]), if the rebuild of
+  /// [partition] is pending.
+  Future<void> _noteChangedIfPending(
+    Transaction txn,
+    String partition, {
+    String? key,
+    String? prefix,
+  }) async {
+    final raw = await txn.objectStore(rebuildsStore).getObject(partition);
+    final row = raw == null ? null : _asMap(raw);
+    if (row?['done'] != true) {
+      await _noteChanged(txn, partition, row, key: key, prefix: prefix);
+    }
+  }
+
+  /// Notes, inside [txn], that the cache changed [key] of [partition], or everything
+  /// under [prefix], while the partition's rebuild is pending ([row] is its row, or
+  /// null for none). The rebuild leaves such a key alone: its listing of the files may
+  /// be from before the change, and the journal keeps the key's file and record in step
+  /// by itself. A key is noted once, however often it changes; a prefix (a sign-out, a
+  /// cleared folder: rare) goes in the partition's row.
+  Future<void> _noteChanged(
+    Transaction txn,
+    String partition,
+    Map<String, Object?>? row, {
+    String? key,
+    String? prefix,
+  }) async {
+    if (key != null) {
+      await txn.objectStore(changedStore).put({
+        'partition': partition,
+        'key': key,
+      });
+      return;
+    }
+    final prefixes = _changedPrefixes(row);
+    if (prefixes.contains(prefix)) return;
+    // A partition with no row is pending from the start, and one is made to hold this.
+    await txn.objectStore(rebuildsStore).put({
+      ...?row,
+      'partition': partition,
+      'done': false,
+      'changedPrefixes': [...prefixes, prefix!],
+    });
+  }
+
+  /// The prefixes the cache changed while the rebuild of [row] was pending.
+  List<String> _changedPrefixes(Map<String, Object?>? row) => [
+    for (final prefix
+        in (row?['changedPrefixes'] as List?) ?? const <Object?>[])
+      prefix! as String,
+  ];
 
   @override
   Future<JournalEntry?> entry(String partition, String key) async {
@@ -718,6 +786,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   RebuildState _toRebuildState(Map<String, Object?>? row) => RebuildState(
     done: row?['done'] == true,
     cursor: row?['cursor'] as String?,
+    heldElsewhere: _heldElsewhere(row),
     soFar: RebuildReport(
       kept: (row?['kept'] as int?) ?? 0,
       added: (row?['added'] as int?) ?? 0,
@@ -726,23 +795,113 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     ),
   );
 
+  /// Whether another runner holds the rebuild of [row], and has written a page
+  /// recently. A lease that ends further ahead than a lease is long was written by a
+  /// clock that has since been put back, and is taken for one that has run out.
+  bool _heldElsewhere(Map<String, Object?>? row) {
+    final owner = row?['owner'];
+    final until = row?['leaseUntil'];
+    if (owner == null || owner == _runner || until is! int) return false;
+    final now = _now().toUtc().microsecondsSinceEpoch;
+    return now < until && until - now <= rebuildLease.inMicroseconds;
+  }
+
+  /// The lease of a runner that writes a page now.
+  int _leaseUntil(Duration pause) {
+    final hold = pause * 3 > rebuildLease ? pause * 3 : rebuildLease;
+    return _now().add(hold).toUtc().microsecondsSinceEpoch;
+  }
+
+  /// Says that the records of [partition] may no longer match its files, so that its
+  /// next rebuild starts from the beginning; a rebuild that is running stops at its next
+  /// page, and is begun again by whoever runs it.
+  ///
+  /// **Call it before the listing for the rebuild is taken.** From this transaction on,
+  /// every change the cache makes in the partition is noted, and the rebuild leaves those
+  /// keys alone; so whatever the listing does not show was either settled before it was
+  /// taken or is noted. The notes still owed now are noted too, since their files may
+  /// change after the listing.
   @override
   Future<void> markRebuildNeeded(String partition) async {
-    final txn = _database.transaction(rebuildsStore, idbModeReadWrite);
-    await txn.objectStore(rebuildsStore).put({
-      'partition': partition,
-      'done': false,
-    });
+    final txn = _database.transaction([
+      rebuildsStore,
+      changedStore,
+      operationsStore,
+    ], idbModeReadWrite);
+    final owed = await txn.objectStore(operationsStore).getAll();
+    await _markNeeded(txn, partition, owed);
     await txn.completed;
   }
 
   /// Says that no partition's records can be trusted to match its files (the database
   /// failed its check): every partition's next rebuild starts from the beginning.
   Future<void> markAllRebuildsNeeded() async {
-    final txn = _database.transaction(rebuildsStore, idbModeReadWrite);
-    await txn.objectStore(rebuildsStore).clear();
+    final txn = _database.transaction([
+      rebuildsStore,
+      changedStore,
+      operationsStore,
+      totalsStore,
+    ], idbModeReadWrite);
+    final owed = await txn.objectStore(operationsStore).getAll();
+    final partitions = {
+      for (final key in await txn.objectStore(totalsStore).getAllKeys())
+        key as String,
+      for (final key in await txn.objectStore(rebuildsStore).getAllKeys())
+        key as String,
+      for (final note in owed) _asMap(note)['partition']! as String,
+    };
+    for (final partition in partitions) {
+      await _markNeeded(txn, partition, owed);
+    }
     await txn.completed;
   }
+
+  /// Marks the rebuild of [partition] needed inside [txn]: a new generation, from the
+  /// beginning, with nothing noted as changed but the keys of the notes still [owed].
+  Future<void> _markNeeded(
+    Transaction txn,
+    String partition,
+    List<Object?> owed,
+  ) async {
+    final rebuilds = txn.objectStore(rebuildsStore);
+    final changed = txn.objectStore(changedStore);
+    final raw = await rebuilds.getObject(partition);
+    final generation = raw == null
+        ? 0
+        : ((_asMap(raw)['generation'] as int?) ?? 0);
+    await changed.delete(_prefixRange(partition, ''));
+    final prefixes = <String>[];
+    for (final note in owed.map(_asMap)) {
+      if (note['partition'] != partition) continue;
+      final key = note['key'] as String?;
+      if (key != null) {
+        await changed.put({'partition': partition, 'key': key});
+      } else {
+        prefixes.add(note['prefix']! as String);
+      }
+    }
+    await rebuilds.put({
+      'partition': partition,
+      'done': false,
+      'generation': generation + 1,
+      if (prefixes.isNotEmpty) 'changedPrefixes': prefixes,
+    });
+  }
+
+  /// Whether a key of [partition] was changed by the cache while its rebuild was
+  /// pending, or has a file operation owed: what a rebuild, and an adoption, must leave
+  /// alone. [changedKeys] are the keys noted as changed, [prefixes] the prefixes, and
+  /// [owed] the notes.
+  bool _leftAlone(
+    String partition,
+    String key, {
+    required Set<String> changedKeys,
+    required List<String> prefixes,
+    required List<Object?> owed,
+  }) =>
+      changedKeys.contains(key) ||
+      prefixes.any(key.startsWith) ||
+      _owes(owed, partition, key);
 
   /// Whether a rebuild has been begun and not finished, in any partition.
   Future<bool> anyRebuildUnfinished() async {
@@ -801,20 +960,31 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     // A file read, so before the transaction: a browser ends one that waits for
     // anything but its own requests.
     final snapshot = await _snapshotOnce();
-    final txn = _database.transaction([
-      recordsStore,
-      totalsStore,
-      operationsStore,
-    ], idbModeReadWrite);
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     var adopted = false;
     // Each await is a statement of its own: an await inside the right-hand side of
     // `&&` never completed when this was compiled to WebAssembly (dart2wasm, Dart
     // 3.14) and the left-hand side was false.
-    final existing = await records.getObject([partition, file.key]);
-    if (existing == null) {
+    final raw = await txn.objectStore(rebuildsStore).getObject(partition);
+    final row = raw == null ? null : _asMap(raw);
+    // Once the rebuild is done nothing is noted as changed, so nothing would tell an
+    // orphan from a file the cache just deleted: the rebuild has dealt with it anyway.
+    if (row?['done'] != true) {
+      final existing = await records.getObject([partition, file.key]);
+      final noted = await txn.objectStore(changedStore).getObject([
+        partition,
+        file.key,
+      ]);
       final owed = await txn.objectStore(operationsStore).getAll();
-      if (!_owes(owed, partition, file.key)) {
+      final leftAlone = _leftAlone(
+        partition,
+        file.key,
+        changedKeys: {if (noted != null) file.key},
+        prefixes: _changedPrefixes(row),
+        owed: owed,
+      );
+      if (existing == null && !leftAlone) {
         await records.put(
           _adopted(partition, file, snapshot)..remove('restored'),
         );
@@ -830,19 +1000,39 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// outside** (the journal keeps a healthy one in step by itself, see
   /// [JournaledMetadataStore]). It walks the files and the records of [partition]
   /// together, **once, in the order of the keys**, so [dataListing] must be in that
-  /// order: a file with no record gets one, a record with no file is removed, and a
-  /// record whose size is not its file's takes the file's.
+  /// order. It changes only what differs: a file with no record gets one, a record with
+  /// no file is removed, and a record whose size is not its file's takes the file's. A
+  /// partition that is in line costs a read of its records and nothing written.
   ///
+  /// - **Only a partition whose rebuild is pending is walked**: one whose database is
+  ///   new (no row), or that [markRebuildNeeded] marked. One that is in line is left as
+  ///   it is, and the report of its last rebuild returned.
+  /// - **The listing must be from after the partition was marked**, never before (see
+  ///   [markRebuildNeeded]). [dataListing] is listened to only once this run has taken
+  ///   the rebuild, and a mark after that stops the run at its next page; so a stream
+  ///   that lists the files when it is listened to is always right, whatever marks
+  ///   come meanwhile. A list taken beforehand is right only if nothing can mark the
+  ///   partition in between.
+  /// - **It leaves alone every key the cache changed while the rebuild was pending,**
+  ///   and every key with a file operation owed. The journal keeps such a key's file and
+  ///   record in step, and the listing may be from before the change. So no decision
+  ///   depends on a clock or on how long a write takes: a key the rebuild changes is
+  ///   one nothing but the outside world has touched since the listing could have
+  ///   missed it.
   /// - **In pages**, each its own transaction: at most [pageSize] records written
   ///   ([rebuildPageSize]), or [rebuildKeysPerPage] keys looked at with nothing to
   ///   write, with [pause] between pages, so the store stays usable meanwhile.
   /// - **It remembers how far it got**, in the transaction of each page. A rebuild
   ///   that is interrupted (the application is closed) takes up after the last key it
-  ///   dealt with the next time it is called; one that finished starts again from the
-  ///   beginning. [stop], asked between pages, ends this run early.
-  /// - **It leaves alone what a running writer may be in the middle of**: a record
-  ///   committed since just before this run began, and a key the journal owes an
-  ///   operation for.
+  ///   dealt with the next time it is called. [stop], asked between pages, ends this run
+  ///   early.
+  /// - **One runner at a time**: in this store, a second caller gets the run in hand;
+  ///   across connections to the database (tabs, processes), the runner holds a lease
+  ///   in the partition's row, renewed with every page. A call while another connection
+  ///   holds it returns at once, and [rebuildState] says so (`heldElsewhere`); the lease
+  ///   of a runner that died runs out after [rebuildLease], or is taken at once with
+  ///   [takeOver] by a caller that knows no other runner is alive. A runner whose
+  ///   rebuild was marked needed again, or taken over, stops at its next page.
   ///
   /// The report is of the whole rebuild, every run of it. [onProgress] is told after
   /// each page.
@@ -852,20 +1042,20 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     Stream<DataEntry> dataListing, {
     Duration pause = Duration.zero,
     int pageSize = rebuildPageSize,
+    bool takeOver = false,
     bool Function()? stop,
     void Function(RebuildState state)? onProgress,
   }) async {
-    // One at a time for a partition: a second caller gets the run in hand.
+    // One at a time for a partition: a second caller gets the run in hand, and its
+    // listing is never listened to.
     final running = _rebuilding[partition];
-    if (running != null) {
-      unawaited(dataListing.drain<void>().catchError((Object _) {}));
-      return running;
-    }
+    if (running != null) return running;
     final run = _rebuild(
       partition,
       dataListing,
       pause: pause,
       pageSize: pageSize,
+      takeOver: takeOver,
       stop: stop,
       onProgress: onProgress,
     );
@@ -884,28 +1074,40 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     Stream<DataEntry> dataListing, {
     required Duration pause,
     required int pageSize,
+    required bool takeOver,
     required bool Function()? stop,
     required void Function(RebuildState state)? onProgress,
   }) async {
-    // The listing is of the files as they were from about now. Whatever is committed
-    // after this moment the listing may not show, so it is left for another run. The
-    // grace period is for a record that is just behind its bytes and for clocks that
-    // differ a little.
-    final cutoff = _now()
-        .subtract(_rebuildGrace)
-        .toUtc()
-        .microsecondsSinceEpoch;
-    var state = await rebuildState(partition);
-    if (state.done) {
-      // Asked again of a partition that was in line: a new rebuild, from the start.
-      await markRebuildNeeded(partition);
-      state = await rebuildState(partition);
+    // Take the rebuild: unless it is done, or another runner holds it.
+    final claim = _database.transaction(rebuildsStore, idbModeReadWrite);
+    final claimed = await claim.objectStore(rebuildsStore).getObject(partition);
+    final start = claimed == null
+        ? <String, Object?>{'partition': partition, 'done': false}
+        : _asMap(claimed);
+    final take = start['done'] != true && (takeOver || !_heldElsewhere(start));
+    if (take) {
+      await claim.objectStore(rebuildsStore).put({
+        ...start,
+        'owner': _runner,
+        'leaseUntil': _leaseUntil(pause),
+      });
     }
+    await claim.completed;
+    final state = _toRebuildState(start);
+    // Not taken: the listing is never listened to, so a lazy one never lists.
+    if (!take) return state.soFar;
+    final generation = (start['generation'] as int?) ?? 0;
     final cursor = state.cursor;
     var kept = state.soFar.kept;
     var added = state.soFar.added;
     var dropped = state.soFar.dropped;
     var restored = state.soFar.restored;
+    RebuildReport report() => RebuildReport(
+      kept: kept,
+      added: added,
+      dropped: dropped,
+      restored: restored,
+    );
 
     final files = StreamIterator(dataListing);
     final records = _RecordPages(this, partition, cursor, rebuildKeysPerPage);
@@ -931,91 +1133,124 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       var snapshotRead = false;
       final page = <_Step>[];
 
-      /// Does the steps of a page in one transaction, with how far that is.
-      Future<void> commitPage(String upTo, {bool done = false}) async {
+      /// Does the steps of a page in one transaction, with how far that is. Returns
+      /// false, having changed nothing, when this runner no longer holds the rebuild.
+      Future<bool> commitPage(String upTo, {bool done = false}) async {
         if (!snapshotRead && page.any((step) => step.record == null)) {
           snapshotRead = true;
           snapshot = await _snapshotOnce();
         }
-        final txn = _database.transaction([
-          recordsStore,
-          totalsStore,
-          operationsStore,
-          rebuildsStore,
-        ], idbModeReadWrite);
+        final txn = _database.transaction(_journalStores, idbModeReadWrite);
+        final rebuilds = txn.objectStore(rebuildsStore);
+        final rowRaw = await rebuilds.getObject(partition);
+        final row = rowRaw == null ? null : _asMap(rowRaw);
+        if (row?['owner'] != _runner ||
+            ((row?['generation'] as int?) ?? 0) != generation) {
+          // Marked needed again since this run began, or taken over: this run's
+          // listing and cursor are no longer the rebuild's.
+          await txn.completed;
+          return false;
+        }
         final store = txn.objectStore(recordsStore);
+        final changed = txn.objectStore(changedStore);
         final owed = await txn.objectStore(operationsStore).getAll();
+        final prefixes = _changedPrefixes(row);
+        final changedKeys = page.isEmpty
+            ? const <String>{}
+            : {
+                for (final noted in await changed.getAll(
+                  KeyRange.bound(
+                    [partition, page.first.key],
+                    [partition, page.last.key],
+                  ),
+                ))
+                  _asMap(noted)['key']! as String,
+              };
+        bool leftAlone(String key) => _leftAlone(
+          partition,
+          key,
+          changedKeys: changedKeys,
+          prefixes: prefixes,
+          owed: owed,
+        );
         var bytes = 0;
         var count = 0;
         for (final step in page) {
           final file = step.file;
           final key = step.key;
-          if (step.record == null) {
-            // A file with no record, as it looked a moment ago: look again.
-            if (await store.getObject([partition, key]) != null) {
-              kept++;
-            } else if (!_owes(owed, partition, key)) {
-              final record = _adopted(partition, file!, snapshot);
-              if (record.remove('restored') == true) restored++;
-              await store.put(record);
-              added++;
-              bytes += file.size;
-              count++;
-            }
-          } else if (file == null) {
-            // A record with no file. It may have been rewritten since the page.
-            final raw = await store.getObject([partition, key]);
+          if (leftAlone(key)) {
+            // The journal keeps it in step, and the listing may be older than it.
+            if (step.record != null) kept++;
+            continue;
+          }
+          // Nothing but the outside world has changed the key since the listing, so what
+          // the listing says of its file is still true. A file and a record that agree
+          // need nothing, and no read: the common case of a partition in line.
+          if (file != null && step.record?['size'] == file.size) {
+            kept++;
+            continue;
+          }
+          // Otherwise the record is read afresh (a lookup may have made it meanwhile).
+          final raw = await store.getObject([partition, key]);
+          if (file == null) {
+            // A record with no file: the file was removed from outside.
             if (raw == null) continue;
             final record = _asMap(raw);
-            if (_recent(record, cutoff) || _owes(owed, partition, key)) {
-              kept++;
-            } else {
-              await store.delete([partition, key]);
-              dropped++;
-              bytes -= record['size']! as int;
-              count--;
-            }
+            await store.delete([partition, key]);
+            dropped++;
+            bytes -= record['size']! as int;
+            count--;
+          } else if (raw == null) {
+            // A file with no record: its record was lost.
+            final record = _adopted(partition, file, snapshot);
+            if (record.remove('restored') == true) restored++;
+            await store.put(record);
+            added++;
+            bytes += file.size;
+            count++;
           } else {
-            if (step.record!['size'] != file.size) {
-              final raw = await store.getObject([partition, key]);
-              if (raw != null) {
-                final record = Map<String, Object?>.of(_asMap(raw));
-                final size = record['size']! as int;
-                if (size != file.size &&
-                    !_recent(record, cutoff) &&
-                    !_owes(owed, partition, key)) {
-                  // The bytes are the truth about size and time.
-                  record['size'] = file.size;
-                  record['lastModified'] = file.modified
-                      .toUtc()
-                      .microsecondsSinceEpoch;
-                  _setUse(
-                    record,
-                    record['lastAccessed'] as int?,
-                    record['accessCount']! as int,
-                  );
-                  await store.put(record);
-                  bytes += file.size - size;
-                }
-              }
+            final record = Map<String, Object?>.of(_asMap(raw));
+            final size = record['size']! as int;
+            if (size != file.size) {
+              // The bytes are the truth about size and time.
+              record['size'] = file.size;
+              record['lastModified'] = file.modified
+                  .toUtc()
+                  .microsecondsSinceEpoch;
+              _setUse(
+                record,
+                record['lastAccessed'] as int?,
+                record['accessCount']! as int,
+              );
+              await store.put(record);
+              bytes += file.size - size;
             }
             kept++;
           }
         }
         await _addToTotals(txn, partition, bytes: bytes, count: count);
-        final row = {
+        final next = {
           'partition': partition,
           'done': done,
-          if (!done) 'cursor': upTo,
+          'generation': generation,
+          if (!done) ...{
+            'cursor': upTo,
+            'owner': _runner,
+            'leaseUntil': _leaseUntil(pause),
+            if (prefixes.isNotEmpty) 'changedPrefixes': prefixes,
+          },
           'kept': kept,
           'added': added,
           'dropped': dropped,
           'restored': restored,
         };
-        await txn.objectStore(rebuildsStore).put(row);
+        await rebuilds.put(next);
+        // Done: nothing is pending, so nothing more is noted, and what was is let go.
+        if (done) await changed.delete(_prefixRange(partition, ''));
         await txn.completed;
         page.clear();
-        onProgress?.call(_toRebuildState(row));
+        onProgress?.call(_toRebuildState(next));
+        return true;
       }
 
       var file = await nextFile();
@@ -1048,19 +1283,18 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         }
         if (writes >= pageSize || page.length >= rebuildKeysPerPage) {
           writes = 0;
-          await commitPage(last);
+          if (!await commitPage(last)) return report();
           if (stop?.call() ?? false) {
-            return RebuildReport(
-              kept: kept,
-              added: added,
-              dropped: dropped,
-              restored: restored,
-            );
+            await _releaseLease(partition);
+            return report();
           }
           if (pause > Duration.zero) await Future<void>.delayed(pause);
         }
       }
-      await commitPage(last, done: true);
+      if (!await commitPage(last, done: true)) return report();
+    } catch (_) {
+      await _releaseLease(partition);
+      rethrow;
     } finally {
       await files.cancel();
     }
@@ -1078,18 +1312,31 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     if (counted != (row == null ? 0 : _asMap(row)['count'])) {
       await recountTotals(partition);
     }
-    return RebuildReport(
-      kept: kept,
-      added: added,
-      dropped: dropped,
-      restored: restored,
-    );
+    return report();
   }
 
-  /// Whether [record] was committed after [cutoff]: by a writer that may still be at
-  /// work.
-  bool _recent(Map<String, Object?> record, int cutoff) =>
-      ((record['committedAt'] ?? record['lastModified'])! as int) > cutoff;
+  /// Gives up this runner's lease on the rebuild of [partition], if it holds it, so that
+  /// another connection may take the rebuild up at once. Never throws: a lease that is
+  /// not given up runs out.
+  Future<void> _releaseLease(String partition) async {
+    try {
+      final txn = _database.transaction(rebuildsStore, idbModeReadWrite);
+      final rebuilds = txn.objectStore(rebuildsStore);
+      final raw = await rebuilds.getObject(partition);
+      if (raw != null) {
+        final row = Map<String, Object?>.of(_asMap(raw));
+        if (row['owner'] == _runner) {
+          row
+            ..remove('owner')
+            ..remove('leaseUntil');
+          await rebuilds.put(row);
+        }
+      }
+      await txn.completed;
+    } catch (error, stackTrace) {
+      _onError?.call(error, stackTrace);
+    }
+  }
 
   /// Sets the totals of [partition] to what its records add up to. A total changes in
   /// the transaction of its record, so it is only ever wrong in a damaged database
@@ -1172,10 +1419,6 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       'key': info.key,
       'size': info.size,
       'lastModified': info.lastModified.toUtc().microsecondsSinceEpoch,
-      // When this record was written, which is not when the bytes were: a file moved
-      // in keeps the time it had. A rebuild leaves alone what was committed since its
-      // listing began.
-      'committedAt': _now().toUtc().microsecondsSinceEpoch,
       'metadata': metadata,
     };
     final contentType = info.contentType;

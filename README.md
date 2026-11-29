@@ -46,11 +46,15 @@ discards. Once `open` has returned, every record has its file and every file has
 and nothing lists the partition to find out. A note names a place and not an action, so doing
 one twice, or late, undoes nothing.
 
-**A rebuild** (recreating records from a listing of the files and the latest snapshot) is only
-for a database that was lost. It runs in the background, in pages a lookup waits about a
-hundredth of a second for, writes down how far it got so that an application closed in the
-middle goes on from there, and a lookup that arrives before it reaches a key finds the file
-and makes its record at once.
+**A rebuild** compares a partition's files with its records, key by key, and changes only
+what differs. It runs only for a database that was lost, failed its check, or whose files
+were removed from outside, never as routine. It runs in the background, in pages a lookup
+waits about a hundredth of a second for; it writes down how far it got so that an
+application closed in the middle goes on from there; one connection runs it at a time, by a
+lease in the database; and a lookup that arrives before it reaches a key finds the file and
+makes its record at once. While it is pending the database notes every key the cache
+changes, and the rebuild leaves those alone, so a listing older than a change is never
+trusted and no clock decides anything ([docs/DESIGN.md](docs/DESIGN.md), section 6).
 
 Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms without the journal; a
 read 0.16 ms; an open with nothing owed 2.5 ms; a rebuild of 100,000 files 28 s in the

@@ -34,10 +34,17 @@ class CountingData extends FileDataStore {
 
   int lists = 0;
 
+  /// Run once, after the next listing is taken and before it is handed back.
+  Future<void> Function()? afterNextList;
+
   @override
-  Future<List<DataEntry>> list(String prefix) {
+  Future<List<DataEntry>> list(String prefix) async {
     lists++;
-    return super.list(prefix);
+    final listed = await super.list(prefix);
+    final after = afterNextList;
+    afterNextList = null;
+    if (after != null) await after();
+    return listed;
   }
 }
 
@@ -418,6 +425,211 @@ void main() {
         },
       );
 
+      test(
+        'files the OS removed while the application was closed are noticed at the next open',
+        () async {
+          for (var i = 0; i < 40; i++) {
+            await backend.write('k$i', bytes(10));
+          }
+          await backend.dispose();
+          // The OS clears the folder while nothing runs. The first timed pass is an
+          // hour away, which a short session never reaches: the open looks.
+          await data.deletePrefix('');
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+            onLost: lost.add,
+          );
+          expect(await backend.rebuilt, isNotNull);
+          expect(await backend.list(''), isEmpty);
+          expect(await metadata.totalBytes(partition: 'files'), 0);
+          expect(lost, isNotEmpty);
+        },
+      );
+
+      test('an open of a healthy partition lists nothing', () async {
+        for (var i = 0; i < 40; i++) {
+          await backend.write('k$i', bytes(10));
+        }
+        await backend.dispose();
+        data.lists = 0;
+        backend = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          now: () => clock,
+        );
+        await backend.rebuilt;
+        expect(data.lists, 0);
+        expect(await backend.list(''), hasLength(40));
+      });
+
+      test(
+        'while a lost database is rebuilt, a delete of an object whose record is not back yet stays deleted',
+        () async {
+          for (var i = 0; i < 300; i++) {
+            await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+          }
+          await backend.dispose();
+          await metadata.close();
+          // A new database over the same files.
+          await cleanUp();
+          (factory, cleanUp) = await engine.create();
+          metadata = await IdbFileMetadataStore.open(
+            factory,
+            'meta.db',
+            now: () => clock,
+          );
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+            rebuildPause: const Duration(milliseconds: 20),
+          );
+          // The last keys, which the walk reaches last.
+          await backend.delete('k299');
+          await backend.deletePrefix('k28');
+          await backend.copy('k297', 'copy');
+          await backend.updateMetadata('k296', metadata: {'a': 'b'});
+          await backend.rebuilt;
+          expect(await backend.exists('k299'), isFalse);
+          expect(await data.exists('k299'), isFalse);
+          expect(await backend.list('k28'), isEmpty);
+          expect(await backend.read('copy'), bytes(10));
+          expect((await backend.head('k296'))!.metadata['a'], 'b');
+          await backend.flush();
+          await expectInStep(data, metadata);
+        },
+      );
+
+      test(
+        'a rebuild marked needed again while it runs begins again with a new listing, and finishes',
+        () async {
+          for (var i = 0; i < 300; i++) {
+            await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+          }
+          await backend.dispose();
+          await metadata.close();
+          await cleanUp();
+          (factory, cleanUp) = await engine.create();
+          metadata = await IdbFileMetadataStore.open(
+            factory,
+            'meta.db',
+            now: () => clock,
+          );
+          data.lists = 0;
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+            rebuildPause: const Duration(milliseconds: 20),
+          );
+          // Files removed from outside, found once the rebuild has begun its walk.
+          while ((await metadata.rebuildState('files')).cursor == null) {
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          await data.delete('k000');
+          await metadata.markRebuildNeeded('files');
+          final report = await backend.rebuilt;
+          expect(report, isNotNull);
+          expect((await metadata.rebuildState('files')).done, isTrue);
+          expect(data.lists, 2, reason: 'listed again');
+          expect(await backend.list(''), hasLength(299));
+        },
+      );
+
+      test(
+        'a listing is taken after the rebuild it is for is taken, so a mark that comes between is never missed',
+        () async {
+          for (var i = 0; i < 20; i++) {
+            await backend.write('k$i', bytes(10));
+          }
+          await backend.dispose();
+          await metadata.close();
+          await cleanUp();
+          (factory, cleanUp) = await engine.create();
+          metadata = await IdbFileMetadataStore.open(
+            factory,
+            'meta.db',
+            now: () => clock,
+          );
+          // Right after the files are listed: another tab deletes one of them (its note
+          // settled and cleared), and then marks the partition again (its spot check).
+          data.afterNextList = () async {
+            final note = await metadata.removeLogged('files', 'k7');
+            await data.delete('k7');
+            await metadata.clearOperations([note]);
+            await metadata.markRebuildNeeded('files');
+          };
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+          );
+          await backend.rebuilt;
+          expect(await metadata.get('files', 'k7'), isNull);
+          await backend.flush();
+          await expectInStep(data, metadata);
+        },
+      );
+
+      test(
+        'an open where one process owns the stores takes up a rebuild whose runner was killed, without waiting for its lease',
+        () async {
+          for (var i = 0; i < 20; i++) {
+            await backend.write('k$i', bytes(10));
+          }
+          await backend.dispose();
+          await metadata.close();
+          await cleanUp();
+          (factory, cleanUp) = await engine.create();
+          metadata = await IdbFileMetadataStore.open(
+            factory,
+            'meta.db',
+            now: () => clock,
+          );
+          // The process before was killed in the middle of the rebuild: its runner
+          // (another connection) wrote a page, and its lease is fresh.
+          final killed = await IdbFileMetadataStore.open(
+            factory,
+            'meta.db',
+            now: () => clock,
+          );
+          final never = Completer<void>();
+          Stream<DataEntry> stalled() async* {
+            final files = await data.list('')
+              ..sort((a, b) => a.key.compareTo(b.key));
+            for (final (i, file) in files.indexed) {
+              yield file;
+              if (i == 1) await never.future;
+            }
+          }
+
+          final dead = killed.rebuild('files', stalled(), pageSize: 1);
+          while ((await metadata.rebuildState('files')).cursor == null) {
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          expect((await metadata.rebuildState('files')).heldElsewhere, isTrue);
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+          );
+          expect(await backend.rebuilt, isNotNull);
+          expect((await metadata.rebuildState('files')).done, isTrue);
+          expect(await backend.list(''), hasLength(20));
+          never.complete();
+          await dead;
+          await killed.close();
+        },
+      );
+
       test('the timed pass of a healthy partition lists nothing', () async {
         for (var i = 0; i < 40; i++) {
           await backend.write('k$i', bytes(10));
@@ -429,12 +641,30 @@ void main() {
       });
 
       test(
+        'a delete of a key with a file put there from outside, and no record, removes the file',
+        () async {
+          await data.write('stray', bytes(20));
+          expect(await backend.exists('stray'), isFalse);
+          await backend.delete('stray');
+          expect(await data.exists('stray'), isFalse);
+          await expectLater(
+            backend.read('stray'),
+            throwsA(isA<FileNotFoundError>()),
+          );
+          await data.write('dir/stray', bytes(20));
+          await backend.deletePrefix('dir/');
+          expect(await data.exists('dir/stray'), isFalse);
+        },
+      );
+
+      test(
         'a file put at a key behind the cache\'s back is not an object until a rebuild adopts it',
         () async {
           await data.write('orphan', bytes(20));
           expect(await backend.exists('orphan'), isFalse);
           expect(await backend.list(''), isEmpty);
-          clock = clock.add(const Duration(hours: 1));
+          // Marked, and then listed: the order a rebuild must have.
+          await metadata.markRebuildNeeded('files');
           await metadata.rebuild(
             'files',
             Stream.fromIterable(await data.list('')),

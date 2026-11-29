@@ -12,8 +12,10 @@ import 'package:sqflite_common/sqlite_api.dart' show DatabaseFactory;
 /// package, the `idb_sqflite` it is pinned to and the layout of the records. When it
 /// differs from what the last open wrote down, the file is copied aside before it is
 /// opened. **Change it whenever the pin in `pubspec.yaml` moves** (a test fails if the
-/// two disagree).
-const String metadataFormat = 'cellar_idb 0.1; idb_sqflite a4f7421; schema 1';
+/// two disagree); the layout's version is taken from [IdbFileMetadataStore].
+const String metadataFormat =
+    'cellar_idb 0.1; idb_sqflite a4f7421; '
+    'schema ${IdbFileMetadataStore.schemaVersion}';
 
 /// Something that happened while the database was opened, which the application may
 /// want to log or show.

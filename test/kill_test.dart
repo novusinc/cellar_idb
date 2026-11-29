@@ -61,6 +61,26 @@ void main() {
   );
 
   test(
+    'a kill in the middle of a transaction is rolled back at the next open, and the database is kept',
+    () async {
+      await runAndKill('mid-transaction', (l) => l == 'in the middle');
+      expect(
+        File('${dir.path}/meta.db-journal').existsSync(),
+        isTrue,
+        reason: 'a hot journal was left',
+      );
+      final opened = await reopen();
+      // Not set aside for a database it is not: SQLite rolled the journal back.
+      expect(opened.isNew, isFalse, reason: opened.events.join('; '));
+      expect(opened.events, isEmpty);
+      expect(await opened.store.count('files'), 20);
+      expect(await opened.store.check(), isEmpty);
+      await opened.store.close();
+    },
+    skip: Platform.isWindows ? 'no SIGKILL' : null,
+  );
+
+  test(
     'a kill during commits loses none that was acknowledged, and the totals agree',
     () async {
       final lines = await runAndKill('commit', (l) => l == 'committed 60');

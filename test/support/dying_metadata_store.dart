@@ -1,0 +1,174 @@
+import 'package:cellar/cellar.dart' show EvictionOrder;
+import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/cellar_idb.dart';
+
+import 'faulty_data_store.dart' show Killed;
+
+/// A [JournaledMetadataStore] that can die, as the database connection of a process
+/// that is killed does: once [dead], every call throws [Killed] and changes nothing.
+/// A call already in flight finishes, as a transaction the database had already been
+/// handed does. With a [FaultyDataStore] that dies at the same moment, it stands for a
+/// kill at any point of any operation.
+class DyingMetadataStore implements JournaledMetadataStore {
+  /// A store that does what [inner] does until it is told to die.
+  DyingMetadataStore(this.inner);
+
+  /// The store that does the work.
+  final JournaledMetadataStore inner;
+
+  /// Whether it has died.
+  bool dead = false;
+
+  Future<T> _alive<T>(Future<T> Function() call) async {
+    if (dead) throw Killed();
+    return call();
+  }
+
+  @override
+  Future<ObjectInfo?> get(String partition, String key) =>
+      _alive(() => inner.get(partition, key));
+
+  @override
+  Future<List<ObjectInfo>> list(String partition, String prefix) =>
+      _alive(() => inner.list(partition, prefix));
+
+  @override
+  Future<void> commit(String partition, ObjectInfo info) =>
+      _alive(() => inner.commit(partition, info));
+
+  @override
+  Future<void> remove(String partition, String key) =>
+      _alive(() => inner.remove(partition, key));
+
+  @override
+  Future<void> removePrefix(String partition, String prefix) =>
+      _alive(() => inner.removePrefix(partition, prefix));
+
+  @override
+  Future<void> patch(
+    String partition,
+    String key,
+    Map<String, String?> changes,
+  ) => _alive(() => inner.patch(partition, key, changes));
+
+  @override
+  Future<int> totalBytes({String? partition, String prefix = ''}) =>
+      _alive(() => inner.totalBytes(partition: partition, prefix: prefix));
+
+  @override
+  Future<List<ObjectInfo>> candidates({
+    required Set<String> partitions,
+    String prefix = '',
+    required EvictionOrder order,
+    required int limit,
+    int skip = 0,
+  }) => _alive(
+    () => inner.candidates(
+      partitions: partitions,
+      prefix: prefix,
+      order: order,
+      limit: limit,
+      skip: skip,
+    ),
+  );
+
+  /// Never throws, as the contract says: a dead process notes no use, and says
+  /// nothing.
+  @override
+  Future<void> noteUse(String partition, String key, DateTime at) async {
+    if (dead) return;
+    await inner.noteUse(partition, key, at);
+  }
+
+  @override
+  Future<RebuildReport> rebuild(
+    String partition,
+    Stream<DataEntry> dataListing, {
+    Duration pause = Duration.zero,
+    int pageSize = IdbFileMetadataStore.rebuildPageSize,
+    bool takeOver = false,
+    bool Function()? stop,
+    void Function(RebuildState state)? onProgress,
+  }) => _alive(
+    () => inner.rebuild(
+      partition,
+      dataListing,
+      pause: pause,
+      pageSize: pageSize,
+      takeOver: takeOver,
+      // A kill stops the walk at its next page, as it stops everything else.
+      stop: () => dead || (stop?.call() ?? false),
+      onProgress: onProgress,
+    ),
+  );
+
+  @override
+  Future<int> commitStaged(
+    String partition,
+    ObjectInfo info, {
+    required String staged,
+  }) => _alive(() => inner.commitStaged(partition, info, staged: staged));
+
+  @override
+  Future<int> removeLogged(String partition, String key) =>
+      _alive(() => inner.removeLogged(partition, key));
+
+  @override
+  Future<int> removePrefixLogged(String partition, String prefix) =>
+      _alive(() => inner.removePrefixLogged(partition, prefix));
+
+  @override
+  Future<JournalEntry?> entry(String partition, String key) =>
+      _alive(() => inner.entry(partition, key));
+
+  @override
+  Future<Map<String, String?>> stagedUnder(String partition, String prefix) =>
+      _alive(() => inner.stagedUnder(partition, prefix));
+
+  @override
+  Future<Map<String, String>> keysNamingStaged(
+    String partition,
+    Set<String> staged,
+  ) => _alive(() => inner.keysNamingStaged(partition, staged));
+
+  @override
+  Future<void> replaceMetadata(
+    String partition,
+    String key, {
+    String? contentType,
+    Map<String, String> metadata = const {},
+  }) => _alive(
+    () => inner.replaceMetadata(
+      partition,
+      key,
+      contentType: contentType,
+      metadata: metadata,
+    ),
+  );
+
+  @override
+  Future<List<OwedOperation>> owedOperations(
+    String partition, {
+    DateTime? before,
+  }) => _alive(() => inner.owedOperations(partition, before: before));
+
+  @override
+  Future<bool> isOwed(String partition, String key) =>
+      _alive(() => inner.isOwed(partition, key));
+
+  @override
+  Future<void> clearOperations(Iterable<int> ids) =>
+      _alive(() => inner.clearOperations(ids));
+
+  @override
+  Future<RebuildState> rebuildState(String partition) =>
+      _alive(() => inner.rebuildState(partition));
+
+  @override
+  Future<void> markRebuildNeeded(String partition) =>
+      _alive(() => inner.markRebuildNeeded(partition));
+
+  @override
+  Future<bool> adopt(String partition, DataEntry file) =>
+      _alive(() => inner.adopt(partition, file));
+}

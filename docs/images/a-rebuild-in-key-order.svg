@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 610" width="900" height="610" role="img" aria-labelledby="title desc">
-  <title id="title">A rebuild walks the files and the records once in key order, a page at a time, and writes down how far it got</title>
-  <desc id="desc">A rebuild runs only after the database was lost or files were removed from outside. It reads the partition's files and its records, both in the order of their keys, and compares them key by key: a file and a record that agree need nothing written; a file with no record gets one, made from the file and the latest snapshot; a record with no file is dropped, unless it was committed since the rebuild began or the journal owes its key an operation. The work is done in pages. A page is one transaction that writes at most fifty records, the totals, and the last key it dealt with, so a lookup made meanwhile waits about a hundredth of a second. Because how far it got is in the database, a rebuild that is cut short when the application closes goes on after that key at the next open. It runs in the background. A lookup that arrives before the rebuild reaches its key finds no record, looks for the file, and makes its record at once, so an object that is on the device is never reported missing.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 652" width="900" height="652" role="img" aria-labelledby="title desc">
+  <title id="title">A rebuild walks the files and the records once in key order, a page at a time, leaves alone what the cache changed meanwhile, and writes down how far it got</title>
+  <desc id="desc">A rebuild runs only after the database was lost or files were removed from outside. It reads the partition's files and its records, both in the order of their keys, and compares them key by key: a file and a record that agree need nothing written; a file with no record gets one, made from the file and the latest snapshot; a record with no file is dropped. A key the cache changed since the rebuild was marked, or that has a file operation owed, is left alone: the listing may be older than the change, and the journal keeps that key in step by itself, so no clock decides anything. The work is done in pages. A page is one transaction that writes at most fifty records, the totals, and the last key it dealt with, so a lookup made meanwhile waits about a hundredth of a second. Because how far it got is in the database, a rebuild that is cut short when the application closes goes on after that key at the next open. One runner at a time, across tabs and processes: it holds a lease in the same row, renewed with each page. It runs in the background. A lookup that arrives before the rebuild reaches its key finds no record, looks for the file, and makes its record at once, so an object that is on the device is never reported missing.</desc>
   <style>
 svg{--bg:#ffffff;--frame:#d0d7de;--ink:#1f2328;--muted:#59636e;--line:#818b98;
 --panel:#f6f8fa;--border:#d0d7de;
@@ -43,7 +43,7 @@ text{fill:var(--ink)}
 .fill-dev{fill:var(--dev-stroke)}.fill-acc{fill:var(--acc-stroke)}.fill-nov{fill:var(--nov-stroke)}.fill-warn{fill:var(--warn-stroke)}.fill-track{fill:var(--border)}
 </style>
   <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker><marker id="a-dev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-dev"/></marker><marker id="a-nov" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-nov"/></marker><marker id="a-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-warn"/></marker></defs>
-  <rect x="0.5" y="0.5" width="899" height="609" rx="12" class="bg"/>
+  <rect x="0.5" y="0.5" width="899" height="651" rx="12" class="bg"/>
 
   <text x="24" y="44" class="h">A rebuild</text>
   <text x="112" y="44" class="s">only after the database was lost, or files were removed from outside: one walk, in the order of the keys</text>
@@ -95,15 +95,14 @@ text{fill:var(--ink)}
   <text x="712" y="236" class="s">its file is gone</text>
   <rect x="44" y="256" width="200" height="30" rx="8" class="dev" stroke-width="1.25"/>
   <text x="60" y="276" class="b">e</text>
-  <text x="84" y="276" class="s">a file at its key</text>
-  <rect x="330" y="256" width="170" height="30" rx="8" class="dev" stroke-width="1.25"/>
-  <text x="346" y="276" class="b">e</text>
-  <text x="370" y="276" class="s">its record</text>
+  <text x="84" y="276" class="s">listed, then deleted</text>
+  <rect x="330" y="256" width="170" height="30" rx="8" class="panel" stroke-width="1.25" stroke-dasharray="5 4"/>
+  <text x="346" y="276" class="s">no record</text>
   <path d="M244,271 H328" class="ln"/>
   <path d="M500,271 H558" class="ln" marker-end="url(#a)"/>
-  <rect x="560" y="256" width="316" height="30" rx="8" class="panel" stroke-width="1.25"/>
-  <text x="576" y="276" class="b">Nothing to write</text>
-  <text x="712" y="276" class="s">they agree</text>
+  <rect x="560" y="256" width="316" height="30" rx="8" class="acc" stroke-width="1.25"/>
+  <text x="576" y="276" class="b">Leave it alone **</text>
+  <text x="712" y="276" class="s">the cache changed it</text>
   <rect x="44" y="296" width="200" height="30" rx="8" class="dev" stroke-width="1.25"/>
   <text x="60" y="316" class="b">f</text>
   <text x="84" y="316" class="s">a file at its key</text>
@@ -118,28 +117,31 @@ text{fill:var(--ink)}
   <text x="286" y="350" class="l" text-anchor="middle">compared key by key</text>
 
   <!-- a page -->
-  <rect x="24" y="376" width="420" height="118" rx="12" class="wrap-warn" stroke-width="1.5"/>
+  <rect x="24" y="376" width="420" height="134" rx="12" class="wrap-warn" stroke-width="1.5"/>
   <text x="44" y="402" class="h">A page is one transaction</text>
   <text x="44" y="422" class="s">at most 50 records written, so a lookup made meanwhile</text>
   <text x="44" y="438" class="s">waits about a hundredth of a second</text>
   <rect x="44" y="450" width="380" height="30" rx="8" class="warn" stroke-width="1.25"/>
   <text x="60" y="470" class="b">records + totals + "done up to key c"</text>
+  <text x="44" y="498" class="s">It runs in the background: open does not wait for it.</text>
 
   <path d="M444,435 H486" class="ln-warn" marker-end="url(#a-warn)"/>
   <text x="465" y="427" class="l" text-anchor="middle">writes</text>
 
-  <rect x="488" y="376" width="388" height="118" rx="12" class="wrap-dev" stroke-width="1.5"/>
+  <rect x="488" y="376" width="388" height="134" rx="12" class="wrap-dev" stroke-width="1.5"/>
   <text x="508" y="402" class="h">How far it got is in the database</text>
   <text x="508" y="422" class="s">the application is closed in the middle?</text>
   <text x="508" y="438" class="s">The next open goes on after that key,</text>
   <text x="508" y="454" class="s">and does not start again.</text>
-  <text x="508" y="478" class="s">It runs in the background: open does not wait for it.</text>
+  <text x="508" y="478" class="s">One runner at a time, across tabs and processes:</text>
+  <text x="508" y="494" class="s">a lease in the same row, renewed with each page.</text>
 
   <!-- a lookup that arrives first -->
-  <rect x="24" y="514" width="852" height="52" rx="8" class="dev" stroke-width="1.25"/>
-  <text x="40" y="536" class="b">A lookup that arrives before the rebuild reaches its key</text>
-  <text x="40" y="554" class="s">finds no record, looks for the file, and makes its record there and then: an object that is on the device is never reported missing.</text>
+  <rect x="24" y="530" width="852" height="52" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="40" y="552" class="b">A lookup that arrives before the rebuild reaches its key</text>
+  <text x="40" y="570" class="s">finds no record, looks for the file, and makes its record there and then: an object that is on the device is never reported missing.</text>
 
-  <text x="24" y="590" class="s">* Unless the record was committed since the rebuild began, or the journal owes its key an operation: a writer may still be at work on it.</text>
+  <text x="24" y="610" class="s">* Unless the cache changed the key since the rebuild was marked (as e), or owes it a file operation.</text>
+  <text x="24" y="628" class="s">** The listing may be older than the change. The journal keeps a key the cache changed in step by itself, so no clock decides.</text>
 
 </svg>
