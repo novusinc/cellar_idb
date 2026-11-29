@@ -1,0 +1,49 @@
+name: cellar_idb
+description: >-
+  A metadata database for cellar, on idb_shim: one record per stored object (size,
+  content type, times, use counts, caller metadata) in the browser's IndexedDB or in
+  SQLite, with the bytes in files or OPFS. Eviction order and usage are queries.
+version: 0.0.0
+repository: https://github.com/novusinc/cellar_idb
+# Depends on git packages (the cellar fork, and the idb_sqflite fork), which pub.dev
+# does not accept.
+publish_to: none
+
+environment:
+  sdk: ^3.12.0
+
+dependencies:
+  # The fork of cellar (github.com/novusinc/cellar), by the commit of its `novus`
+  # branch this package is tested with.
+  cellar:
+    git:
+      url: https://github.com/novusinc/cellar
+      ref: 40af841c0322c6b06d682fd7c4758d3ca7a3fa5b
+
+  # The IndexedDB API, on the browser's IndexedDB and on sembast (tests).
+  idb_shim: ^2.11.3
+
+  # IndexedDB on SQLite, for the VM, Android, iOS, macOS, Windows and Linux. Our fork
+  # (github.com/novusinc/idb_sqflite), whose pull requests #1 and #2 make a range of a
+  # composite key one index seek on sqlite 3.15 and later, where the released 1.5.3
+  # sorts the whole range (0.4 ms per thousand entries, 1.3 s at 1,000,000 entries).
+  # Pinned by the merge commit of #2 until a release has them.
+  idb_sqflite:
+    git:
+      url: https://github.com/novusinc/idb_sqflite
+      ref: a4f7421b05e94f89baffce7c31959fc061aab4ce
+      path: idb_sqflite
+
+  meta: ^1.16.0
+
+dev_dependencies:
+  # The StorageBackend conformance battery, from the fork's repository.
+  cellar_test:
+    git:
+      url: https://github.com/novusinc/cellar
+      ref: 7fdd4ca
+      path: cellar_test
+
+  lints: ^6.0.0
+  test: ^1.31.0
+  sqflite_common_ffi: ^2.4.7
