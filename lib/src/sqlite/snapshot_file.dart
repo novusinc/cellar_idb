@@ -41,10 +41,10 @@ class MetadataSnapshotter {
   /// Told of a write that failed, which never reaches the caller of [maybeWrite].
   final void Function(Object error, StackTrace stackTrace)? onError;
 
-  /// While true nothing is written: the database is new, or was replaced, and its
-  /// records are not yet rebuilt, so a snapshot of it would replace the good one with
-  /// an empty one.
-  bool paused = false;
+  /// While it answers true nothing is written: the database is new, or was replaced,
+  /// and its records are not all back, so a snapshot of it would replace the good one
+  /// with a poorer one.
+  Future<bool> Function()? holdWhile;
 
   final DateTime Function() _now;
   DateTime? _lastWritten;
@@ -53,10 +53,10 @@ class MetadataSnapshotter {
   /// Writes a snapshot if there is none yet or the last one is [interval] old. Safe to
   /// call often (on a timer, and when the application pauses). Never throws.
   Future<bool> maybeWrite() async {
-    if (paused) return false;
     final last = _lastWritten ?? _fileTime();
     if (last != null && _now().difference(last) < interval) return false;
     try {
+      if (await holdWhile?.call() ?? false) return false;
       await writeNow();
       return true;
     } catch (error, stackTrace) {
@@ -67,11 +67,13 @@ class MetadataSnapshotter {
 
   /// Writes a snapshot now. One at a time: a second call waits for the one running.
   Future<void> writeNow() {
-    if (paused) {
-      throw StateError('the records are not rebuilt yet');
-    }
     final previous = _writing;
-    final next = previous.catchError((Object _) {}).then((_) => _write());
+    final next = previous.catchError((Object _) {}).then((_) async {
+      if (await holdWhile?.call() ?? false) {
+        throw StateError('the records are not all rebuilt yet');
+      }
+      await _write();
+    });
     _writing = next;
     return next;
   }

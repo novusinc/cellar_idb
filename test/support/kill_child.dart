@@ -27,20 +27,19 @@ Future<void> main(List<String> args) async {
       stdout.writeln('committed $i');
     }
   } else {
-    for (var i = 0; i < 5; i++) {
-      await store.commit(
-        'files',
-        ObjectInfo(key: 'old$i', size: 10, lastModified: written),
-      );
-    }
     stdout.writeln('ready');
-    // Everything the data store holds is new, so the rebuild writes every record.
+    // A database that was lost: every file needs its record back.
     await store.rebuild(
       'files',
       Stream.fromIterable([
         for (var i = 0; i < 40000; i++)
-          DataEntry(key: 'f$i', size: 3, modified: written),
+          DataEntry(
+            key: 'f${i.toString().padLeft(6, '0')}',
+            size: 3,
+            modified: written,
+          ),
       ]),
+      onProgress: (state) => stdout.writeln('page ${state.soFar.added}'),
     );
     stdout.writeln('rebuilt');
   }

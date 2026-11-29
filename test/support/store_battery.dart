@@ -475,10 +475,10 @@ void runStoreBattery(Engine engine) {
       // rebuild runs at the end of it: well past the grace period.
       Future<RebuildReport> rebuildLater(
         String partition,
-        Stream<DataEntry> listing,
+        Iterable<DataEntry> listing,
       ) {
         now = at(3600);
-        return store.rebuild(partition, listing);
+        return store.rebuild(partition, Stream.fromIterable(listing));
       }
 
       test(
@@ -486,10 +486,10 @@ void runStoreBattery(Engine engine) {
         () async {
           await store.commit('files', info('kept', size: 5, written: 1));
           await store.commit('files', info('gone', size: 9, written: 2));
-          final report = await rebuildLater(
-            'files',
-            Stream.fromIterable([file('kept', 5, 1), file('new', 7, 3)]),
-          );
+          final report = await rebuildLater('files', [
+            file('kept', 5, 1),
+            file('new', 7, 3),
+          ]);
           expect(report, const RebuildReport(kept: 1, added: 1, dropped: 1));
           expect(await store.get('files', 'gone'), isNull);
           final added = (await store.get('files', 'new'))!;
@@ -500,16 +500,10 @@ void runStoreBattery(Engine engine) {
         },
       );
 
-      test('the totals are the sum of what is there afterwards', () async {
+      test('the totals follow what it adds and drops', () async {
         await store.commit('files', info('kept', size: 5));
         await store.commit('files', info('gone', size: 9));
-        // Drift: a total that is wrong, as one a crash could leave.
-        await store.commit('files', info('x', size: 1));
-        await store.remove('files', 'x');
-        await rebuildLater(
-          'files',
-          Stream.fromIterable([file('kept', 5, 0), file('new', 7, 0)]),
-        );
+        await rebuildLater('files', [file('kept', 5, 0), file('new', 7, 0)]);
         expect(await store.totalBytes(partition: 'files'), 12);
         expect(await store.count('files'), 2);
       });
@@ -521,10 +515,7 @@ void runStoreBattery(Engine engine) {
             'files',
             info('k', size: 5, written: 1, contentType: 'a/b'),
           );
-          final report = await rebuildLater(
-            'files',
-            Stream.value(file('k', 8, 6)),
-          );
+          final report = await rebuildLater('files', [file('k', 8, 6)]);
           expect(report.kept, 1);
           final got = (await store.get('files', 'k'))!;
           expect(got.size, 8);
@@ -536,36 +527,39 @@ void runStoreBattery(Engine engine) {
 
       test('another partition is left alone', () async {
         await store.commit('other', info('o', size: 3));
-        await rebuildLater('files', Stream.value(file('f', 1, 0)));
+        await rebuildLater('files', [file('f', 1, 0)]);
         expect(await store.get('other', 'o'), isNotNull);
         expect(await store.totalBytes(partition: 'other'), 3);
+        expect((await store.rebuildState('other')).done, isFalse);
       });
 
       test(
-        'a record committed, or a file written, just before the rebuild is left alone',
+        'a record committed just before the rebuild is left alone, though its file is not listed',
         () async {
-          // A write in progress has the file and not yet the record, or the record
-          // and not yet the file in a listing that was taken before it.
+          // A write in progress: its record is committed, and its file was not there
+          // yet when the files were listed.
           now = at(3590);
           await store.commit('files', info('recent', size: 5, written: 3590));
-          final report = await rebuildLater(
-            'files',
-            Stream.value(file('inflight', 9, 3590)),
-          );
+          final report = await rebuildLater('files', const []);
           expect(report, const RebuildReport(kept: 1));
           expect(await store.get('files', 'recent'), isNotNull);
-          expect(await store.get('files', 'inflight'), isNull);
           expect(await store.totalBytes(partition: 'files'), 5);
         },
       );
 
-      test('what is older than the grace period is not', () async {
+      test('a file with no record is given one however new it is', () async {
+        // New bytes are staged, never put at a key, before their record exists. So
+        // a file at a key with no record, and nothing owed for it, lost its record,
+        // and leaving it for "the next pass" would leave it for ever.
+        final report = await rebuildLater('files', [file('new', 9, 3599)]);
+        expect(report, const RebuildReport(added: 1));
+        expect(await store.get('files', 'new'), isNotNull);
+      });
+
+      test('what is older than the grace period is dropped', () async {
         now = at(3000);
         await store.commit('files', info('old', size: 5, written: 3000));
-        final report = await rebuildLater(
-          'files',
-          Stream.value(file('orphan', 9, 3000)),
-        );
+        final report = await rebuildLater('files', [file('orphan', 9, 3000)]);
         expect(report, const RebuildReport(added: 1, dropped: 1));
       });
 
@@ -597,19 +591,75 @@ void runStoreBattery(Engine engine) {
             'files',
             info('moved', size: 5, written: -30 * 24 * 3600),
           );
-          final report = await rebuildLater('files', const Stream.empty());
+          final report = await rebuildLater('files', const []);
           expect(report, const RebuildReport(kept: 1));
           expect(await store.get('files', 'moved'), isNotNull);
         },
       );
 
       test('an empty partition and an empty listing', () async {
-        expect(
-          await rebuildLater('files', const Stream.empty()),
-          const RebuildReport(),
-        );
+        expect(await rebuildLater('files', const []), const RebuildReport());
         expect(await store.totalBytes(partition: 'files'), 0);
+        expect((await store.rebuildState('files')).done, isTrue);
       });
+
+      test(
+        'a listing that is not in the order of the keys is refused',
+        () async {
+          await expectLater(
+            rebuildLater('files', [file('b', 1, 0), file('a', 1, 0)]),
+            throwsArgumentError,
+          );
+        },
+      );
+
+      test('a key the journal owes an operation for is left alone', () async {
+        // A delete whose file is still to go: the record is gone, the file is listed.
+        now = at(0);
+        await store.commit('files', info('deleting', size: 5));
+        await store.removeLogged('files', 'deleting');
+        // And a write whose bytes are not in place yet: the record is there, the
+        // file at the key is the old one, of another size.
+        await store.commit('files', info('writing', size: 5));
+        await store.commitStaged(
+          'files',
+          info('writing', size: 9),
+          staged: '1-a',
+        );
+        final report = await rebuildLater('files', [
+          file('deleting', 5, 0),
+          file('writing', 5, 0),
+        ]);
+        expect(report, const RebuildReport(kept: 1));
+        expect(await store.get('files', 'deleting'), isNull);
+        expect((await store.get('files', 'writing'))!.size, 9);
+      });
+
+      test(
+        'a total that is wrong is put right when the rebuild ends',
+        () async {
+          for (var i = 0; i < 5; i++) {
+            await store.commit('files', info('k$i', size: 10));
+          }
+          final txn = store.database.transaction(
+            IdbFileMetadataStore.totalsStore,
+            idbModeReadWrite,
+          );
+          await txn.objectStore(IdbFileMetadataStore.totalsStore).put({
+            'partition': 'files',
+            'bytes': 1,
+            'count': 99,
+          });
+          await txn.completed;
+          expect(await store.check(), isNotEmpty);
+          await rebuildLater('files', [
+            for (var i = 0; i < 5; i++) file('k$i', 10, 0),
+          ]);
+          expect(await store.totalBytes(partition: 'files'), 50);
+          expect(await store.count('files'), 5);
+          expect(await store.check(), isEmpty);
+        },
+      );
     });
 
     group('the journal of file operations', () {
@@ -802,54 +852,62 @@ void runStoreBattery(Engine engine) {
       );
     });
 
-    group('rebuild, in pages', () {
-      DataEntry file(String key, int size) =>
-          DataEntry(key: key, size: size, modified: at(0));
+    group('rebuild, in pages, that takes up where it stopped', () {
+      String key(int i) => 'k${i.toString().padLeft(5, '0')}';
+      List<DataEntry> files(int n) => [
+        for (var i = 0; i < n; i++)
+          DataEntry(key: key(i), size: 3, modified: at(0)),
+      ];
+
+      test(
+        'a partition that was never rebuilt in this database is pending from the start',
+        () async {
+          final state = await store.rebuildState('files');
+          expect(state.done, isFalse);
+          expect(state.cursor, isNull);
+          expect(state.soFar, const RebuildReport());
+        },
+      );
 
       test(
         'more files than a page are all given records, and the totals follow',
         () async {
-          final n = 1037;
           now = at(3600);
           final report = await store.rebuild(
             'files',
-            Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
+            Stream.fromIterable(files(1037)),
           );
-          expect(report, RebuildReport(added: n));
-          expect(await store.count('files'), n);
-          expect(await store.totalBytes(partition: 'files'), n * 3);
+          expect(report, const RebuildReport(added: 1037));
+          expect(await store.count('files'), 1037);
+          expect(await store.totalBytes(partition: 'files'), 1037 * 3);
           expect(await store.check(), isEmpty);
+          final state = await store.rebuildState('files');
+          expect(state.done, isTrue);
+          expect(state.cursor, isNull);
         },
       );
 
       test(
         'more records than a page whose files are gone are all dropped',
         () async {
-          final n = 1037;
           now = at(3600);
-          await store.rebuild(
-            'files',
-            Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
-          );
+          await store.rebuild('files', Stream.fromIterable(files(1037)));
           now = at(7200);
           final report = await store.rebuild(
             'files',
-            Stream.fromIterable([file('k0', 3), file('k1', 3)]),
+            Stream.fromIterable(files(2)),
           );
-          expect(report, RebuildReport(kept: 2, dropped: n - 2));
+          expect(report, const RebuildReport(kept: 2, dropped: 1035));
           expect(await store.count('files'), 2);
           expect(await store.totalBytes(partition: 'files'), 6);
         },
       );
 
       test('the store answers while a rebuild runs', () async {
-        final n = 2000;
+        const n = 2000;
         now = at(3600);
         final seen = <int>{};
-        final rebuild = store.rebuild(
-          'files',
-          Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
-        );
+        final rebuild = store.rebuild('files', Stream.fromIterable(files(n)));
         var done = false;
         unawaited(rebuild.whenComplete(() => done = true));
         while (!done) {
@@ -865,27 +923,96 @@ void runStoreBattery(Engine engine) {
         expect(await store.count('files'), n);
       });
 
-      test('a key the journal owes an operation for is left alone', () async {
-        // A delete whose file is still to go: the record is gone, the file is listed.
-        now = at(0);
-        await store.commit('files', info('deleting', size: 5));
-        await store.removeLogged('files', 'deleting');
-        // And a write whose bytes are not in place yet: the record is there, the file
-        // at the key is the old one, of another size.
-        await store.commit('files', info('writing', size: 5));
-        await store.commitStaged(
-          'files',
-          info('writing', size: 9),
-          staged: '1-a',
-        );
+      test(
+        'a rebuild that is stopped has written down how far it got, and the next one goes on from there',
+        () async {
+          now = at(3600);
+          var pages = 0;
+          final first = await store.rebuild(
+            'files',
+            Stream.fromIterable(files(1200)),
+            pageSize: 100,
+            stop: () => ++pages == 3,
+          );
+          expect(first, const RebuildReport(added: 300));
+          var state = await store.rebuildState('files');
+          expect(state.done, isFalse);
+          expect(state.cursor, key(299));
+          expect(await store.count('files'), 300);
+
+          // What it already dealt with is not looked at again: a record removed behind
+          // it stays removed, where a rebuild from the start would make it again.
+          await store.remove('files', key(5));
+          final second = await store.rebuild(
+            'files',
+            Stream.fromIterable(files(1200)),
+            pageSize: 100,
+          );
+          expect(second, const RebuildReport(added: 1200));
+          expect(await store.get('files', key(5)), isNull);
+          expect(await store.count('files'), 1199);
+          state = await store.rebuildState('files');
+          expect(state.done, isTrue);
+          expect(state.soFar, const RebuildReport(added: 1200));
+        },
+      );
+
+      test('progress is told after each page', () async {
         now = at(3600);
-        final report = await store.rebuild(
+        final told = <int>[];
+        await store.rebuild(
           'files',
-          Stream.fromIterable([file('deleting', 5), file('writing', 5)]),
+          Stream.fromIterable(files(250)),
+          pageSize: 100,
+          onProgress: (state) => told.add(state.soFar.added),
         );
-        expect(report, const RebuildReport(kept: 1));
-        expect(await store.get('files', 'deleting'), isNull);
-        expect((await store.get('files', 'writing'))!.size, 9);
+        expect(told, [100, 200, 250]);
+      });
+
+      test('a second call while one runs is given the one that runs', () async {
+        now = at(3600);
+        final first = store.rebuild('files', Stream.fromIterable(files(600)));
+        final second = store.rebuild('files', Stream.fromIterable(files(600)));
+        expect(await second, await first);
+        expect(await store.count('files'), 600);
+      });
+
+      test(
+        'a partition said to need a rebuild is pending again, from the start',
+        () async {
+          now = at(3600);
+          await store.rebuild('files', Stream.fromIterable(files(10)));
+          expect((await store.rebuildState('files')).done, isTrue);
+          await store.markRebuildNeeded('files');
+          final state = await store.rebuildState('files');
+          expect(state.done, isFalse);
+          expect(state.cursor, isNull);
+          expect(state.soFar, const RebuildReport());
+        },
+      );
+
+      test('adopt makes the record of one file, once', () async {
+        final file = DataEntry(key: 'k', size: 9, modified: at(5));
+        expect(await store.adopt('files', file), isTrue);
+        final got = (await store.get('files', 'k'))!;
+        expect(got.size, 9);
+        expect(got.lastModified, at(5));
+        expect(await store.totalBytes(partition: 'files'), 9);
+        expect(await store.adopt('files', file), isFalse);
+        expect(await store.count('files'), 1);
+      });
+
+      test('adopt leaves a key the journal owes an operation for', () async {
+        await store.commit('files', info('k', size: 5));
+        await store.removeLogged('files', 'k');
+        expect(
+          await store.adopt(
+            'files',
+            DataEntry(key: 'k', size: 5, modified: at(0)),
+          ),
+          isFalse,
+        );
+        expect(await store.get('files', 'k'), isNull);
       });
 
       test(
@@ -904,7 +1031,6 @@ void runStoreBattery(Engine engine) {
             'count': 99,
           });
           await txn.completed;
-          expect(await store.check(), isNotEmpty);
           await store.recountTotals('files');
           expect(await store.totalBytes(partition: 'files'), 50);
           expect(await store.count('files'), 5);

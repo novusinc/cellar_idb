@@ -119,4 +119,55 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
 
   /// Clears the notes [ids]: their files are in line.
   Future<void> clearOperations(Iterable<int> ids);
+
+  /// Brings the records of [partition] into line with its files, [dataListing], which
+  /// must be **in the order of the keys**. In pages of [pageSize] keys, each its own
+  /// transaction, with [pause] between them; how far it got is written down with each
+  /// page, so a rebuild that is cut short takes up where it stopped the next time.
+  /// [stop], asked between pages, ends this run early. The report is of the whole
+  /// rebuild, every run of it.
+  @override
+  Future<RebuildReport> rebuild(
+    String partition,
+    Stream<DataEntry> dataListing, {
+    Duration pause,
+    int pageSize,
+    bool Function()? stop,
+    void Function(RebuildState state)? onProgress,
+  });
+
+  /// Where the rebuild of [partition] stands in this database. A partition that was
+  /// never rebuilt here is pending from the start: that is what a database that was
+  /// lost and made again looks like.
+  Future<RebuildState> rebuildState(String partition);
+
+  /// Says that the records of [partition] may no longer match its files (some were
+  /// removed from outside), so that its next rebuild starts from the beginning.
+  Future<void> markRebuildNeeded(String partition);
+
+  /// Makes a record for the file [file] of [partition], if it has none and nothing is
+  /// owed for its key, taking from the latest snapshot what the bytes do not say.
+  /// Returns whether it did. For a lookup that arrives before a rebuild has reached
+  /// the key: the object is there, and only its record was lost.
+  Future<bool> adopt(String partition, DataEntry file);
+}
+
+/// Where a partition's rebuild stands.
+class RebuildState {
+  /// A state.
+  const RebuildState({required this.done, this.cursor, required this.soFar});
+
+  /// Whether the records of the partition have been brought into line with its files
+  /// since this database was made (or since they were last said to need it).
+  final bool done;
+
+  /// The last key a rebuild that is not [done] has dealt with, in the order of the
+  /// keys, or null when it has not begun. The next run takes up after it.
+  final String? cursor;
+
+  /// What the rebuild has done so far, over every run of it.
+  final RebuildReport soFar;
+
+  @override
+  String toString() => 'RebuildState(done: $done, cursor: $cursor, $soFar)';
 }

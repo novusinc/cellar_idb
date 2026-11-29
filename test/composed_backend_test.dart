@@ -71,6 +71,9 @@ void main() {
         now: () => clock,
         onLost: lost.add,
       );
+      // A new database: the partition's rebuild finds nothing, and is done.
+      await backend.rebuilt;
+      data.lists = 0;
     });
 
     tearDown(() async {
@@ -407,6 +410,8 @@ void main() {
           await data.deletePrefix('');
           clock = clock.add(const Duration(hours: 1));
           await backend.reconcile('');
+          // It found records with no file, and rebuilds in the background.
+          expect(await backend.rebuilt, isNotNull);
           expect(await backend.list(''), isEmpty);
           expect(await metadata.totalBytes(partition: 'files'), 0);
           expect(lost, isNotEmpty);
@@ -434,9 +439,133 @@ void main() {
             'files',
             Stream.fromIterable(await data.list('')),
           );
+          data.lists = 0;
           expect(await backend.exists('orphan'), isTrue);
           expect(await backend.read('orphan'), bytes(20));
           expect(await metadata.totalBytes(partition: 'files'), 20);
+        },
+      );
+    });
+
+    group('a database that was lost', () {
+      /// The files of [n] objects, and then a database that knows none of them, as
+      /// after a loss: a new store over the same files.
+      Future<IdbFileMetadataStore> loseTheDatabase(int n) async {
+        for (var i = 0; i < n; i++) {
+          await backend.write(
+            'k${i.toString().padLeft(4, '0')}',
+            bytes(10 + i % 7, i),
+          );
+        }
+        await backend.dispose();
+        return IdbFileMetadataStore.open(
+          factory,
+          'lost.db',
+          now: () => clock.add(const Duration(hours: 1)),
+          useWindow: Duration.zero,
+        );
+      }
+
+      test(
+        'is rebuilt in the background, and open does not wait for it',
+        () async {
+          final fresh = await loseTheDatabase(300);
+          addTearDown(fresh.close);
+          RebuildReport? told;
+          final next = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: fresh,
+            rebuildPause: const Duration(milliseconds: 5),
+            onRebuilt: (report) => told = report,
+          );
+          addTearDown(next.dispose);
+          // Open has returned; the records are not all back.
+          expect(await fresh.count('files'), lessThan(300));
+
+          final report = await next.rebuilt;
+
+          expect(report, const RebuildReport(added: 300));
+          expect(told, report);
+          expect(await fresh.count('files'), 300);
+          expect((await fresh.rebuildState('files')).done, isTrue);
+          await next.dispose();
+          await expectInStep(data, fresh);
+        },
+      );
+
+      test(
+        'an object looked up before the rebuild reaches it is found, and its record made there and then',
+        () async {
+          final fresh = await loseTheDatabase(600);
+          addTearDown(fresh.close);
+          final next = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: fresh,
+            // Slow, so that the lookups below come first.
+            rebuildPause: const Duration(seconds: 5),
+          );
+          addTearDown(next.dispose);
+
+          // The last key, which a rebuild in key order reaches last.
+          final info = await next.head('k0599');
+
+          expect(
+            info,
+            isNotNull,
+            reason: 'the file is there: only its record was lost',
+          );
+          expect(info!.size, 10 + 599 % 7);
+          expect(await next.exists('k0598'), isTrue);
+          expect(await next.read('k0599'), bytes(10 + 599 % 7, 599));
+          expect(await next.exists('nope'), isFalse);
+          expect((await fresh.rebuildState('files')).done, isFalse);
+        },
+      );
+
+      test(
+        'a rebuild cut short by a close goes on from where it stopped at the next open',
+        () async {
+          final fresh = await loseTheDatabase(1200);
+          addTearDown(fresh.close);
+          final first = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: fresh,
+            rebuildPause: const Duration(milliseconds: 200),
+          );
+          // The application is closed with the rebuild under way.
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await first.dispose();
+          final stopped = await fresh.rebuildState('files');
+          expect(stopped.done, isFalse);
+          expect(stopped.cursor, isNotNull);
+          expect(stopped.soFar.added, inInclusiveRange(1, 1199));
+
+          final second = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: fresh,
+            rebuildPause: Duration.zero,
+          );
+          addTearDown(second.dispose);
+          final report = await second.rebuilt;
+
+          expect(report, const RebuildReport(added: 1200));
+          expect(await fresh.count('files'), 1200);
+          await second.dispose();
+          await expectInStep(data, fresh);
+        },
+      );
+
+      test(
+        'once it is rebuilt, a lookup of a key with no record does not look for a file',
+        () async {
+          // The rebuild is done (setUp waited for it): a file with no record is not an
+          // object, as it is not at any other time.
+          await data.write('stray', bytes(5));
+          expect(await backend.head('stray'), isNull);
         },
       );
     });

@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cellar_idb/src/idb_file_metadata_store.dart';
-import 'package:cellar/cellar_lowlevel.dart' show DataEntry, RebuildReport;
 import 'package:cellar_idb/src/sqlite/guarded_database_factory.dart';
 import 'package:cellar_idb/src/sqlite/snapshot_file.dart';
 import 'package:cellar_idb/src/sqlite/sqlite_file_inspection.dart';
@@ -59,8 +58,8 @@ enum MetadataOpenEventKind {
   /// [metadataFormat].
   copiedBeforeUpgrade,
 
-  /// The consistency check after the open found something wrong; a rebuild puts it
-  /// right.
+  /// The consistency check after the open found something wrong; every partition is
+  /// rebuilt, which puts it right.
   consistencyCheckFailed,
 
   /// A copy that had been kept long enough, or a quarantined file past its time, was
@@ -68,56 +67,45 @@ enum MetadataOpenEventKind {
   removedOld,
 }
 
-/// A database that was opened, and what the application must do next.
+/// A database that was opened.
 class OpenedMetadata {
   /// A result.
   OpenedMetadata(
     this.store,
     this.snapshotter,
     this.events, {
-    required bool needsRebuild,
-  }) : _needsRebuild = needsRebuild {
-    snapshotter.paused = needsRebuild;
+    required this.isNew,
+  }) {
     store.snapshotSource = snapshotter.read;
+    // A database that was just made is empty until its partitions are rebuilt, and a
+    // snapshot of it would replace the one the rebuilds restore from. So nothing is
+    // written until a rebuild has been begun and none is unfinished.
+    var waitingForFirstRebuild = isNew;
+    snapshotter.holdWhile = () async {
+      if (await store.anyRebuildUnfinished()) return true;
+      if (waitingForFirstRebuild) {
+        if (!await store.anyRebuildRecorded()) return true;
+        waitingForFirstRebuild = false;
+      }
+      return false;
+    };
   }
 
   /// The store, usable.
   final IdbFileMetadataStore store;
 
-  /// Writes the snapshots a later rebuild restores from, and reads the latest. It does
-  /// not write while a rebuild is pending.
+  /// Writes the snapshots a rebuild restores from, and reads the latest. It does not
+  /// write while a rebuild is unfinished.
   final MetadataSnapshotter snapshotter;
 
   /// What happened on the way.
   final List<MetadataOpenEvent> events;
 
-  bool _needsRebuild;
-
-  /// Whether the records may not match the bytes: the database is new or was replaced,
-  /// or its check failed. Call [rebuild] with each partition's listing.
-  bool get needsRebuild => _needsRebuild;
-
-  /// Brings the records of every partition in [listings] into line with its bytes
-  /// (each value gives that partition's data listing), restoring from the snapshot
-  /// what the bytes do not say, and then lets snapshots be written again.
-  Future<Map<String, RebuildReport>> rebuild(
-    Map<String, Stream<DataEntry> Function()> listings,
-  ) async {
-    final reports = <String, RebuildReport>{};
-    for (final entry in listings.entries) {
-      reports[entry.key] = await store.rebuild(entry.key, entry.value());
-    }
-    // A total changes with its record, so one that is wrong is damage, which only a
-    // count of the records puts right.
-    if ((await store.check()).isNotEmpty) {
-      for (final partition in listings.keys) {
-        await store.recountTotals(partition);
-      }
-    }
-    _needsRebuild = false;
-    snapshotter.paused = false;
-    return reports;
-  }
+  /// Whether the database was made at this open: there was none, or the one there was
+  /// could not be used and was set aside. Its records come back by themselves: a
+  /// `ComposedBackend` opened on it rebuilds its partition in the background, from the
+  /// files and the latest snapshot.
+  final bool isNew;
 }
 
 /// What the last open wrote down, beside the database.
@@ -168,15 +156,15 @@ class _State {
 /// - Before `idb_sqflite` sees the file it is inspected. One it would empty (written
 ///   by a newer release) or recreate the tables of (bad bookkeeping) or that is not a
 ///   database is **set aside whole** (`$name.quarantined-<time>`, only the newest
-///   kept, for [quarantineKept]) and a new database is made, with
-///   [OpenedMetadata.needsRebuild] set.
+///   kept, for [quarantineKept]) and a new database is made
+///   ([OpenedMetadata.isNew]), whose records the backends rebuild in the background.
 /// - The database is opened through a [GuardedDatabaseFactory], so even a file that
 ///   changed between the inspection and the open is refused, not emptied.
 /// - A file at a different [format] from the last open's is **copied aside first**
 ///   (`$name.before-upgrade`, one copy). It is kept until the store has opened and
 ///   passed its check on [copyLaunches] later launches and [copyKept] has passed.
-/// - After the open the store's [IdbFileMetadataStore.check] runs; a problem sets
-///   [OpenedMetadata.needsRebuild].
+/// - After the open the store's [IdbFileMetadataStore.check] runs; a problem marks
+///   every partition for a rebuild.
 ///
 /// A file that cannot be opened twice running is set aside too: the records are
 /// rebuilt from the bytes and the snapshot, and nothing of the bytes is touched.
@@ -197,7 +185,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
   final copyPath = '$path.before-upgrade';
   final stateFile = File('$path.state.json');
   final events = <MetadataOpenEvent>[];
-  var needsRebuild = false;
+  var isNew = false;
   Directory(directory).createSync(recursive: true);
   final state = _State.read(stateFile);
 
@@ -214,7 +202,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
     events.add(
       MetadataOpenEvent(kind, 'set aside as $target: $why', path: target),
     );
-    needsRebuild = true;
+    isNew = true;
     // Only the newest is kept.
     for (final old in _quarantined(directory, name)) {
       if (old.path != target) {
@@ -239,7 +227,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
           'a new database',
         ),
       );
-      needsRebuild = true;
+      isNew = true;
     case SqliteFileState.ok:
       if (state.format != format) {
         File(path).copySync(copyPath);
@@ -295,7 +283,9 @@ Future<OpenedMetadata> openSqliteMetadataStore({
 
   final problems = await store.check();
   if (problems.isNotEmpty) {
-    needsRebuild = true;
+    // Every partition is checked against its files again, which also counts its
+    // records and puts a wrong total right.
+    await store.markAllRebuildsNeeded();
     events.add(
       MetadataOpenEvent(
         MetadataOpenEventKind.consistencyCheckFailed,
@@ -350,7 +340,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
       onError: onError,
     ),
     events,
-    needsRebuild: needsRebuild,
+    isNew: isNew,
   );
 }
 

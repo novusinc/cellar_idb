@@ -57,14 +57,17 @@ void main() {
         await work.delete(recursive: true);
       });
 
-      test('opens whole: nothing is set aside, nothing needs rebuilding', () {
-        expect(opened.needsRebuild, isFalse, reason: opened.events.join('; '));
-        expect(
-          opened.events.map((e) => e.kind),
-          [MetadataOpenEventKind.copiedBeforeUpgrade],
-          reason: 'a file with nothing written down about it is copied first',
-        );
-      });
+      test(
+        'opens whole: nothing is set aside, and it is not a new database',
+        () {
+          expect(opened.isNew, isFalse, reason: opened.events.join('; '));
+          expect(
+            opened.events.map((e) => e.kind),
+            [MetadataOpenEventKind.copiedBeforeUpgrade],
+            reason: 'a file with nothing written down about it is copied first',
+          );
+        },
+      );
 
       test('has every record, as it was written', () async {
         final records = (expected['records']! as List)
@@ -108,6 +111,8 @@ void main() {
           expect((await opened.store.owedOperations('files')).single.id, note);
           await opened.store.clearOperations([note]);
           expect(await opened.store.removeLogged('files', 'new'), isNotNull);
+          // And it knows where its rebuilds stand.
+          expect((await opened.store.rebuildState('files')).done, isTrue);
           expect(await opened.store.check(), isEmpty);
         },
       );

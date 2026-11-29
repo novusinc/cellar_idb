@@ -60,9 +60,11 @@ class ComposedBackend
     required this._metadata,
     required this.keyPrefix,
     required this._staleAfter,
+    required this._rebuildPause,
     required this._now,
     this._onError,
     this._onLost,
+    this._onRebuilt,
   });
 
   /// Opens a backend for [partition], keeping bytes in [data] and records in
@@ -79,6 +81,15 @@ class ComposedBackend
   /// process owns the stores (a phone, a desktop): at open, everything left over is
   /// dead. Where another tab may be in the middle of a write, give it a minute.
   ///
+  /// **A rebuild, when the database is new.** If the partition's records were never
+  /// checked against its files in this database (it was lost and made again), a
+  /// rebuild starts **in the background**: `open` does not wait for it, and the backend
+  /// is usable at once, because a lookup of an object whose record is not back yet
+  /// finds its file and makes the record there and then. The rebuild works in pages
+  /// with [rebuildPause] between them, remembers how far it got, and takes up from
+  /// there the next time the application runs. [rebuilt] completes when it is done, and
+  /// [onRebuilt] is told.
+  ///
   /// [onError] is told of what failed without failing a caller. [onLost] is told of a
   /// record that was dropped because its file was gone.
   static Future<ComposedBackend> open({
@@ -87,9 +98,11 @@ class ComposedBackend
     required JournaledMetadataStore metadata,
     String keyPrefix = '',
     Duration staleAfter = Duration.zero,
+    Duration rebuildPause = const Duration(milliseconds: 20),
     DateTime Function()? now,
     void Function(Object error, StackTrace stackTrace)? onError,
     void Function(String key)? onLost,
+    void Function(RebuildReport report)? onRebuilt,
   }) async {
     final backend = ComposedBackend._(
       partition: partition,
@@ -97,11 +110,14 @@ class ComposedBackend
       metadata: metadata,
       keyPrefix: keyPrefix,
       staleAfter: staleAfter,
+      rebuildPause: rebuildPause,
       now: now ?? DateTime.now,
       onError: onError,
       onLost: onLost,
+      onRebuilt: onRebuilt,
     );
     await backend.recover(olderThan: staleAfter);
+    if (!(await metadata.rebuildState(partition)).done) backend._startRebuild();
     return backend;
   }
 
@@ -114,9 +130,52 @@ class ComposedBackend
   final DataStore _data;
   final JournaledMetadataStore _metadata;
   final Duration _staleAfter;
+  final Duration _rebuildPause;
   final DateTime Function() _now;
   final void Function(Object error, StackTrace stackTrace)? _onError;
   final void Function(String key)? _onLost;
+  final void Function(RebuildReport report)? _onRebuilt;
+
+  // ── A rebuild in the background ────────────────────────────────────────────
+
+  /// Whether the partition's records are still being brought back: a lookup that
+  /// finds none looks for the file.
+  bool _rebuildPending = false;
+  Future<RebuildReport?>? _rebuilding;
+
+  /// Completes when the rebuild that is running has finished, with what the whole
+  /// rebuild did; at once, with null, when none is running. A rebuild that fails, or
+  /// is stopped by [dispose], completes with null too, and is taken up again later.
+  Future<RebuildReport?> get rebuilt => _rebuilding ?? Future.value();
+
+  /// Starts the partition's rebuild, or does nothing when it is running.
+  void _startRebuild() {
+    if (_rebuilding != null) return;
+    _rebuildPending = true;
+    _rebuilding = () async {
+      try {
+        // In the order of the keys, which is the order the records are read in.
+        final files = await _data.list('')
+          ..sort((a, b) => a.key.compareTo(b.key));
+        final report = await _metadata.rebuild(
+          partition,
+          Stream.fromIterable(files),
+          pause: _rebuildPause,
+          stop: () => isDisposed,
+        );
+        if (isDisposed) return null;
+        _rebuildPending = false;
+        _onRebuilt?.call(report);
+        return report;
+      } catch (error, stackTrace) {
+        // It stays pending: the next timed pass, or the next open, takes it up.
+        _onError?.call(error, stackTrace);
+        return null;
+      } finally {
+        _rebuilding = null;
+      }
+    }();
+  }
 
   @override
   String get disposeLabel => 'ComposedBackend($partition)';
@@ -483,8 +542,16 @@ class ComposedBackend
   // ── Metadata ───────────────────────────────────────────────────────────────
 
   @override
-  Future<ObjectInfo?> head(String key) {
+  Future<ObjectInfo?> head(String key) async {
     checkNotDisposed();
+    final info = await _metadata.get(partition, key);
+    if (info != null || !_rebuildPending) return info;
+    // No record, and the rebuild has not finished: the record may be one that was
+    // lost with the database. If the file is there, its record is made now, and the
+    // caller is not told that an object it has is missing.
+    final file = await _data.stat(key);
+    if (file == null) return null;
+    await _metadata.adopt(partition, file);
     return _metadata.get(partition, key);
   }
 
@@ -569,6 +636,8 @@ class ComposedBackend
     _listeners.clear();
     _clearTimer?.cancel();
     _clearTimer = null;
+    // A rebuild stops at its next page, and has written down where.
+    await _rebuilding;
     await _queue;
     await _clearSettled();
   }
@@ -651,8 +720,8 @@ class ComposedBackend
   /// reveals. It finishes what a process that died (another tab) left owed for more
   /// than a minute, and it looks at a few of the oldest records for files that were
   /// removed from outside (the OS clearing a cache folder). If one is gone it drops
-  /// that record, and since such a purge rarely takes one file, it then checks the
-  /// rest, in pages, with the store's rebuild.
+  /// that record, and since such a purge rarely takes one file, it then starts a
+  /// rebuild of the partition in the background ([rebuilt]).
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
@@ -672,11 +741,10 @@ class ComposedBackend
       await _dropIfLost(info.key);
       lost = true;
     }
-    if (lost) {
-      await _metadata.rebuild(
-        partition,
-        Stream.fromFuture(_data.list('')).expand((entries) => entries),
-      );
+    if (lost) await _metadata.markRebuildNeeded(partition);
+    // Taken up here too when an earlier run was cut short or failed.
+    if (lost || !(await _metadata.rebuildState(partition)).done) {
+      _startRebuild();
     }
   }
 

@@ -18,6 +18,8 @@ void main() {
   // An hour after the files of a test are written, so that none is "in progress".
   late DateTime clock;
   final errors = <Object>[];
+  final backends = <ComposedBackend>[];
+  final stores = <IdbFileMetadataStore>[];
 
   setUpAll(sqfliteFfiInit);
 
@@ -28,34 +30,61 @@ void main() {
     data = FileDataStore(dataDir.path);
     clock = DateTime.now().add(const Duration(hours: 1));
     errors.clear();
+    backends.clear();
+    stores.clear();
   });
 
-  tearDown(() => dir.delete(recursive: true));
+  tearDown(() async {
+    for (final backend in backends) {
+      await backend.dispose();
+    }
+    for (final store in stores) {
+      try {
+        await store.close();
+      } catch (_) {
+        // Closed by its test.
+      }
+    }
+    await dir.delete(recursive: true);
+  });
 
-  Future<OpenedMetadata> open() => openSqliteMetadataStore(
-    factory: databaseFactoryFfi,
-    directory: dir.path,
-    name: 'meta.db',
-    now: () => clock,
-    useWindow: Duration.zero,
-    onError: (error, _) => errors.add(error),
-  );
+  Future<OpenedMetadata> open() async {
+    final opened = await openSqliteMetadataStore(
+      factory: databaseFactoryFfi,
+      directory: dir.path,
+      name: 'meta.db',
+      now: () => clock,
+      useWindow: Duration.zero,
+      onError: (error, _) => errors.add(error),
+    );
+    stores.add(opened.store);
+    return opened;
+  }
 
-  Future<ComposedBackend> backendOver(OpenedMetadata opened) =>
-      ComposedBackend.open(
-        partition: 'files',
-        data: data,
-        metadata: opened.store,
-        now: () => clock,
-      );
+  /// The backend of the one partition, which rebuilds it if the database is new.
+  Future<ComposedBackend> backendOver(OpenedMetadata opened) async {
+    final backend = await ComposedBackend.open(
+      partition: 'files',
+      data: data,
+      metadata: opened.store,
+      now: () => clock,
+      rebuildPause: Duration.zero,
+    );
+    backends.add(backend);
+    return backend;
+  }
 
-  Stream<DataEntry> listing() =>
-      Stream.fromFuture(data.list('')).expand((entries) => entries);
+  /// A store in use: its partition's rebuild (of nothing) is done.
+  Future<(OpenedMetadata, ComposedBackend)> inUse() async {
+    final opened = await open();
+    final backend = await backendOver(opened);
+    await backend.rebuilt;
+    return (opened, backend);
+  }
 
   group('writing and reading a snapshot', () {
     test('every record comes back, with what the bytes do not say', () async {
-      final opened = await open();
-      final backend = await backendOver(opened);
+      final (opened, backend) = await inUse();
       await backend.write(
         'a',
         bytes(10),
@@ -63,7 +92,6 @@ void main() {
       );
       await backend.read('a');
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      await opened.rebuild({'files': listing});
       await opened.snapshotter.writeNow();
       final snapshot = (await opened.snapshotter.read())!;
       final record = snapshot.recordOf('files', 'a')!;
@@ -74,12 +102,12 @@ void main() {
       expect(record.lastAccessed, isNotNull);
       expect(snapshot.recordOf('files', 'nope'), isNull);
       expect(snapshot.recordOf('other', 'a'), isNull);
+      await backend.dispose();
       await opened.store.close();
     });
 
     test('a large store is written in pages and read back whole', () async {
-      final opened = await open();
-      await opened.rebuild({'files': () => const Stream.empty()});
+      final (opened, backend) = await inUse();
       for (var i = 0; i < 2500; i++) {
         await opened.store.commit(
           'files',
@@ -96,19 +124,20 @@ void main() {
       for (final i in [0, 999, 1000, 1001, 2499]) {
         expect(snapshot.recordOf('files', 'k$i')!.metadata, {'n': '$i'});
       }
+      await backend.dispose();
       await opened.store.close();
     });
 
     test(
       'maybeWrite writes the first, and then no more often than the interval',
       () async {
-        final opened = await open();
-        await opened.rebuild({'files': () => const Stream.empty()});
+        final (opened, backend) = await inUse();
         expect(await opened.snapshotter.maybeWrite(), isTrue);
         clock = clock.add(const Duration(minutes: 30));
         expect(await opened.snapshotter.maybeWrite(), isFalse);
         clock = clock.add(const Duration(minutes: 31));
         expect(await opened.snapshotter.maybeWrite(), isTrue);
+        await backend.dispose();
         await opened.store.close();
       },
     );
@@ -116,8 +145,7 @@ void main() {
     test(
       'two writes at once run one after the other and leave one file',
       () async {
-        final opened = await open();
-        await opened.rebuild({'files': () => const Stream.empty()});
+        final (opened, backend) = await inUse();
         await Future.wait([
           opened.snapshotter.writeNow(),
           opened.snapshotter.writeNow(),
@@ -127,6 +155,7 @@ void main() {
           (f) => f.path.contains('.snapshot.gz'),
         );
         expect(left, hasLength(1));
+        await backend.dispose();
         await opened.store.close();
       },
     );
@@ -136,19 +165,15 @@ void main() {
     test(
       'a write that fails leaves the previous snapshot whole and no temp file',
       () async {
-        final opened = await open();
-        await opened.store.commit(
-          'files',
-          ObjectInfo(
-            key: 'a',
-            size: 1,
-            lastModified: DateTime.utc(2026),
-            contentType: 'a/b',
-          ),
+        final (opened, backend) = await inUse();
+        await backend.write(
+          'a',
+          bytes(1),
+          const WriteOptions(contentType: 'a/b'),
         );
-        await opened.rebuild({'files': () => const Stream.empty()});
         await opened.snapshotter.writeNow();
         final before = File('$path.snapshot.gz').readAsBytesSync();
+        await backend.dispose();
         await opened.store.close();
         await expectLater(opened.snapshotter.writeNow(), throwsA(anything));
         expect(File('$path.snapshot.gz').readAsBytesSync(), before);
@@ -159,12 +184,12 @@ void main() {
     test(
       'a temp file left by a killed write is not read as the snapshot',
       () async {
-        final opened = await open();
-        await opened.rebuild({'files': () => const Stream.empty()});
+        final (opened, backend) = await inUse();
         File('$path.snapshot.gz.tmp-123').writeAsBytesSync([1, 2, 3]);
         expect(await opened.snapshotter.read(), isNull, reason: 'none yet');
         await opened.snapshotter.writeNow();
         expect(await opened.snapshotter.read(), isNotNull);
+        await backend.dispose();
         await opened.store.close();
       },
     );
@@ -182,8 +207,9 @@ void main() {
   });
 
   group('losing the database', () {
-    Future<void> fill(OpenedMetadata opened) async {
-      final backend = await backendOver(opened);
+    /// A cache in use, with two objects and a snapshot of them; then closed.
+    Future<void> useAndClose() async {
+      final (opened, backend) = await inUse();
       await backend.write(
         'doc',
         bytes(100),
@@ -202,16 +228,17 @@ void main() {
         clock = clock.add(const Duration(minutes: 2));
         await Future<void>.delayed(const Duration(milliseconds: 30));
       }
-      await opened.rebuild({'files': listing});
       await opened.snapshotter.writeNow();
+      await backend.dispose();
+      await opened.store.close();
     }
 
     Future<void> expectRestored(OpenedMetadata opened) async {
-      expect(opened.needsRebuild, isTrue);
-      final reports = await opened.rebuild({'files': listing});
-      expect(reports['files']!.added, 2);
-      expect(reports['files']!.restored, 2);
+      expect(opened.isNew, isTrue);
       final backend = await backendOver(opened);
+      final report = (await backend.rebuilt)!;
+      expect(report.added, 2);
+      expect(report.restored, 2);
       final doc = (await backend.head('doc'))!;
       expect(doc.contentType, 'application/pdf');
       expect(doc.metadata['fileId'], 'f1');
@@ -223,87 +250,112 @@ void main() {
     test(
       'a deleted database is rebuilt from the bytes and the snapshot',
       () async {
-        var opened = await open();
-        await fill(opened);
-        await opened.store.close();
+        await useAndClose();
         File(path).deleteSync();
-        opened = await open();
+        final opened = await open();
         await expectRestored(opened);
-        await opened.store.close();
       },
     );
 
     test(
       'a corrupted database is set aside, and rebuilt the same way',
       () async {
-        var opened = await open();
-        await fill(opened);
-        await opened.store.close();
+        await useAndClose();
         File(path).writeAsBytesSync(List.filled(4096, 0x41));
-        opened = await open();
+        final opened = await open();
         expect(
           opened.events.map((e) => e.kind),
           contains(MetadataOpenEventKind.quarantinedNotADatabase),
         );
         await expectRestored(opened);
-        await opened.store.close();
+      },
+    );
+
+    test(
+      'an object looked up before the rebuild reaches it has what the snapshot kept of it',
+      () async {
+        await useAndClose();
+        File(path).deleteSync();
+        final opened = await open();
+        final backend = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: opened.store,
+          now: () => clock,
+        );
+        backends.add(backend);
+        final doc = (await backend.head('doc'))!;
+        expect(doc.contentType, 'application/pdf');
+        expect(doc.metadata['fileId'], 'f1');
       },
     );
 
     test(
       'with no snapshot a rebuild still finds every file, without what the bytes do not say',
       () async {
-        var opened = await open();
-        await fill(opened);
-        await opened.store.close();
+        await useAndClose();
         File(path).deleteSync();
         File('$path.snapshot.gz').deleteSync();
-        opened = await open();
-        final reports = await opened.rebuild({'files': listing});
-        expect(reports['files']!.added, 2);
-        expect(reports['files']!.restored, 0);
-        expect(
-          (await (await backendOver(opened)).head('doc'))!.contentType,
-          isNull,
-        );
-        await opened.store.close();
+        final opened = await open();
+        final backend = await backendOver(opened);
+        final report = (await backend.rebuilt)!;
+        expect(report.added, 2);
+        expect(report.restored, 0);
+        expect((await backend.head('doc'))!.contentType, isNull);
       },
     );
 
     test(
       'a file that changed since the snapshot is not given the old one\'s record',
       () async {
-        var opened = await open();
-        await fill(opened);
-        await opened.store.close();
+        await useAndClose();
         await data.write('doc', bytes(7));
         File(path).deleteSync();
-        opened = await open();
-        final reports = await opened.rebuild({'files': listing});
-        expect(reports['files']!.restored, 1, reason: 'only img is the same');
-        expect(
-          (await (await backendOver(opened)).head('doc'))!.contentType,
-          isNull,
-        );
-        await opened.store.close();
+        final opened = await open();
+        final backend = await backendOver(opened);
+        final report = (await backend.rebuilt)!;
+        expect(report.restored, 1, reason: 'only img is the same');
+        expect((await backend.head('doc'))!.contentType, isNull);
       },
     );
 
     test(
-      'the empty new database does not replace the snapshot before the rebuild',
+      'the new database does not replace the snapshot before its records are back',
       () async {
-        var opened = await open();
-        await fill(opened);
-        await opened.store.close();
+        await useAndClose();
         final good = File('$path.snapshot.gz').readAsBytesSync();
         File(path).deleteSync();
-        opened = await open();
+        final opened = await open();
+
+        // Nothing is rebuilt yet: no backend has opened.
         expect(await opened.snapshotter.maybeWrite(), isFalse);
-        expect(() => opened.snapshotter.writeNow(), throwsStateError);
+        await expectLater(opened.snapshotter.writeNow(), throwsStateError);
         expect(File('$path.snapshot.gz').readAsBytesSync(), good);
-        await opened.rebuild({'files': listing});
-        expect(opened.snapshotter.paused, isFalse);
-        await opened.store.close();
+
+        // A rebuild that is begun and not finished holds it too.
+        await opened.store.rebuild(
+          'files',
+          Stream.fromIterable(
+            await data.list('')
+              ..sort((a, b) => a.key.compareTo(b.key)),
+          ),
+          pageSize: 1,
+          stop: () => true,
+        );
+        expect((await opened.store.rebuildState('files')).done, isFalse);
+        expect(await opened.snapshotter.maybeWrite(), isFalse);
+        expect(File('$path.snapshot.gz').readAsBytesSync(), good);
+
+        // Once the partition is rebuilt, snapshots are written again.
+        final backend = await backendOver(opened);
+        await backend.rebuilt;
+        expect((await opened.store.rebuildState('files')).done, isTrue);
+        await opened.snapshotter.writeNow();
+        final snapshot = (await opened.snapshotter.read())!;
+        expect(
+          snapshot.recordOf('files', 'doc')!.contentType,
+          'application/pdf',
+        );
       },
     );
   });

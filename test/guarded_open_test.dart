@@ -124,7 +124,7 @@ void main() {
   group('the first open and the next', () {
     test('a new database is made, and the caller is told to rebuild', () async {
       final opened = await open();
-      expect(opened.needsRebuild, isTrue);
+      expect(opened.isNew, isTrue);
       expect(kinds(opened), {MetadataOpenEventKind.created});
       await opened.store.close();
     });
@@ -134,7 +134,7 @@ void main() {
       await seed(opened);
       await opened.store.close();
       opened = await open();
-      expect(opened.needsRebuild, isFalse);
+      expect(opened.isNew, isFalse);
       expect(opened.events, isEmpty);
       expect(await opened.store.list('files', ''), hasLength(3));
       await opened.store.close();
@@ -155,7 +155,7 @@ void main() {
         await tamper('PRAGMA user_version = 2');
         final opened = await open();
         expect(kinds(opened), contains(MetadataOpenEventKind.quarantinedNewer));
-        expect(opened.needsRebuild, isTrue);
+        expect(opened.isNew, isTrue);
         expect(await opened.store.list('files', ''), isEmpty);
         final kept = aside('meta.db.quarantined-').single;
         // The records are all still in what was set aside.
@@ -188,7 +188,7 @@ void main() {
         contains(MetadataOpenEventKind.quarantinedNotADatabase),
       );
       expect(aside('meta.db.quarantined-'), hasLength(1));
-      expect(opened.needsRebuild, isTrue);
+      expect(opened.isNew, isTrue);
       await opened.store.close();
     });
 
@@ -315,12 +315,23 @@ void main() {
 
   group('the consistency check', () {
     test(
-      'a total that is wrong sets needsRebuild, and a rebuild puts it right',
+      'a total that is wrong marks every partition for a rebuild, which puts it right',
       () async {
+        List<DataEntry> files() => [
+          for (var i = 0; i < 3; i++)
+            DataEntry(
+              key: 'k$i',
+              size: 7,
+              modified: DateTime.utc(2026, 11, 29),
+            ),
+        ];
+        // A database in use: its partition has been rebuilt once.
         var opened = await open();
         await seed(opened);
+        await opened.store.rebuild('files', Stream.fromIterable(files()));
+        expect((await opened.store.rebuildState('files')).done, isTrue);
         await opened.store.close();
-        // A total that does not match the records, as a crash could leave.
+        // A total that does not match the records, as damage could leave.
         final idb = await getIdbFactorySqflite(databaseFactoryFfi).open(path);
         final txn = idb.transaction('totals', 'readwrite');
         await txn.objectStore('totals').put({
@@ -330,22 +341,16 @@ void main() {
         });
         await txn.completed;
         idb.close();
+
         opened = await open();
-        expect(opened.needsRebuild, isTrue);
+        expect(opened.isNew, isFalse, reason: 'the file is the same one');
         expect(
           kinds(opened),
           contains(MetadataOpenEventKind.consistencyCheckFailed),
         );
-        await opened.rebuild({
-          'files': () => Stream.fromIterable([
-            for (var i = 0; i < 3; i++)
-              DataEntry(
-                key: 'k$i',
-                size: 7,
-                modified: DateTime.utc(2026, 11, 29),
-              ),
-          ]),
-        });
+        expect((await opened.store.rebuildState('files')).done, isFalse);
+        clock = clock.add(const Duration(hours: 1));
+        await opened.store.rebuild('files', Stream.fromIterable(files()));
         expect(await opened.store.check(), isEmpty);
         expect(await opened.store.totalBytes(partition: 'files'), 21);
         expect(await opened.store.count('files'), 3);
@@ -362,7 +367,7 @@ void main() {
       await opened.store.close();
       flaky.failures = 1;
       opened = await open(factory: flaky);
-      expect(opened.needsRebuild, isFalse);
+      expect(opened.isNew, isFalse);
       expect(await opened.store.list('files', ''), hasLength(3));
       await opened.store.close();
     });
@@ -378,7 +383,7 @@ void main() {
         kinds(opened),
         contains(MetadataOpenEventKind.quarantinedUnopenable),
       );
-      expect(opened.needsRebuild, isTrue);
+      expect(opened.isNew, isTrue);
       expect(aside('meta.db.quarantined-'), hasLength(1));
       await opened.store.commit('files', info);
       expect(await opened.store.list('files', ''), hasLength(1));

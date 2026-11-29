@@ -69,7 +69,7 @@ void main() {
           .map((l) => int.parse(l.substring(10)))
           .toList();
       final opened = await reopen();
-      expect(opened.needsRebuild, isFalse, reason: opened.events.join('; '));
+      expect(opened.isNew, isFalse, reason: opened.events.join('; '));
       final records = await opened.store.list('files', '');
       final keys = records.map((r) => r.key).toSet();
       for (final i in acknowledged) {
@@ -101,7 +101,7 @@ void main() {
           script: 'test/support/kill_ops_child.dart',
         );
         final opened = await reopen();
-        expect(opened.needsRebuild, isFalse, reason: opened.events.join('; '));
+        expect(opened.isNew, isFalse, reason: opened.events.join('; '));
         final data = FileDataStore('${dir.path}/data');
         leftToFinish +=
             (await opened.store.owedOperations('files')).length +
@@ -168,28 +168,43 @@ void main() {
   );
 
   test(
-    'a kill during a rebuild leaves the records as they were, or the rebuilt ones, never half',
+    'a kill during a rebuild leaves what it had done, and the next run goes on from there',
     () async {
-      await runAndKill(
-        'rebuild',
-        (l) => l == 'ready',
-        after: const Duration(milliseconds: 150),
+      // Killed after a few pages.
+      await runAndKill('rebuild', (l) => l == 'page 2000');
+      var opened = await reopen();
+      expect(opened.isNew, isFalse, reason: opened.events.join('; '));
+      final stopped = await opened.store.rebuildState('files');
+      expect(stopped.done, isFalse);
+      expect(stopped.cursor, isNotNull);
+      // Each page is one transaction: the records, the totals and how far it got
+      // agree, whatever page the kill landed in.
+      final records = await opened.store.count('files');
+      expect(records, stopped.soFar.added);
+      expect(records, inInclusiveRange(2000, 39999));
+      expect(await opened.store.totalBytes(partition: 'files'), records * 3);
+      expect(await opened.store.check(), isEmpty);
+      await opened.store.close();
+
+      // The next life of the application finishes it, without starting over.
+      final lines = await runAndKill('rebuild', (l) => l == 'rebuilt');
+      final firstPage = int.parse(
+        lines.firstWhere((l) => l.startsWith('page ')).substring(5),
       );
-      final opened = await reopen();
-      expect(opened.needsRebuild, isFalse, reason: opened.events.join('; '));
-      final records = await opened.store.list('files', '');
       expect(
-        records.length,
-        anyOf(5, 40000),
-        reason: 'the rebuild is one transaction',
+        firstPage,
+        greaterThan(records),
+        reason: 'it went on, it did not restart',
       );
-      expect(
-        await opened.store.totalBytes(partition: 'files'),
-        records.fold<int>(0, (sum, r) => sum + r.size),
-      );
+      opened = await reopen();
+      final state = await opened.store.rebuildState('files');
+      expect(state.done, isTrue);
+      expect(state.soFar.added, 40000);
+      expect(await opened.store.count('files'), 40000);
       expect(await opened.store.check(), isEmpty);
       await opened.store.close();
     },
     skip: Platform.isWindows ? 'no SIGKILL' : null,
+    timeout: const Timeout(Duration(minutes: 5)),
   );
 }
