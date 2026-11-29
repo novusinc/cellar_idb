@@ -468,6 +468,10 @@ void main() {
       DataEntry file(String key, int size, int modified) =>
           DataEntry(key: key, size: size, modified: at(modified));
 
+      // The files and records of these tests are seconds old: an hour on, they are
+      // all well past the grace period.
+      setUp(() => now = at(3600));
+
       test(
         'adds a record for a file that has none, and drops one whose file is gone',
         () async {
@@ -526,6 +530,32 @@ void main() {
         await store.rebuild('files', Stream.value(file('f', 1, 0)));
         expect(await store.get('other', 'o'), isNotNull);
         expect(await store.totalBytes(partition: 'other'), 3);
+      });
+
+      test(
+        'a record or a file written within the grace period is left alone',
+        () async {
+          // A write in progress has the file and not yet the record, or the record
+          // and not yet the file in the listing that was taken before it.
+          await store.commit('files', info('recent', size: 5, written: 3600));
+          final report = await store.rebuild(
+            'files',
+            Stream.value(file('inflight', 9, 3590)),
+          );
+          expect(report, const RebuildReport(kept: 1));
+          expect(await store.get('files', 'recent'), isNotNull);
+          expect(await store.get('files', 'inflight'), isNull);
+          expect(await store.totalBytes(partition: 'files'), 5);
+        },
+      );
+
+      test('what is older than the grace period is not', () async {
+        await store.commit('files', info('old', size: 5, written: 3000));
+        final report = await store.rebuild(
+          'files',
+          Stream.value(file('orphan', 9, 3000)),
+        );
+        expect(report, const RebuildReport(added: 1, dropped: 1));
       });
 
       test('an empty partition and an empty listing', () async {

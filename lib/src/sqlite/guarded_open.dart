@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cellar_idb/src/idb_file_metadata_store.dart';
+import 'package:cellar/cellar_lowlevel.dart' show DataEntry, RebuildReport;
 import 'package:cellar_idb/src/sqlite/guarded_database_factory.dart';
+import 'package:cellar_idb/src/sqlite/snapshot_file.dart';
 import 'package:cellar_idb/src/sqlite/sqlite_file_inspection.dart';
 import 'package:idb_sqflite/idb_sqflite.dart' show getIdbFactorySqflite;
 import 'package:sqflite_common/sqlite_api.dart' show DatabaseFactory;
@@ -69,18 +71,46 @@ enum MetadataOpenEventKind {
 /// A database that was opened, and what the application must do next.
 class OpenedMetadata {
   /// A result.
-  const OpenedMetadata(this.store, this.needsRebuild, this.events);
+  OpenedMetadata(
+    this.store,
+    this.snapshotter,
+    this.events, {
+    required bool needsRebuild,
+  }) : _needsRebuild = needsRebuild {
+    snapshotter.paused = needsRebuild;
+    store.snapshotSource = snapshotter.read;
+  }
 
   /// The store, usable.
   final IdbFileMetadataStore store;
 
-  /// Whether the records may not match the bytes: the database is new or was replaced,
-  /// or its check failed. The caller runs `store.rebuild` for each partition, with
-  /// that partition's data listing.
-  final bool needsRebuild;
+  /// Writes the snapshots a later rebuild restores from, and reads the latest. It does
+  /// not write while a rebuild is pending.
+  final MetadataSnapshotter snapshotter;
 
   /// What happened on the way.
   final List<MetadataOpenEvent> events;
+
+  bool _needsRebuild;
+
+  /// Whether the records may not match the bytes: the database is new or was replaced,
+  /// or its check failed. Call [rebuild] with each partition's listing.
+  bool get needsRebuild => _needsRebuild;
+
+  /// Brings the records of every partition in [listings] into line with its bytes
+  /// (each value gives that partition's data listing), restoring from the snapshot
+  /// what the bytes do not say, and then lets snapshots be written again.
+  Future<Map<String, RebuildReport>> rebuild(
+    Map<String, Stream<DataEntry> Function()> listings,
+  ) async {
+    final reports = <String, RebuildReport>{};
+    for (final entry in listings.entries) {
+      reports[entry.key] = await store.rebuild(entry.key, entry.value());
+    }
+    _needsRebuild = false;
+    snapshotter.paused = false;
+    return reports;
+  }
 }
 
 /// What the last open wrote down, beside the database.
@@ -304,7 +334,17 @@ Future<OpenedMetadata> openSqliteMetadataStore({
 
   state.format = format;
   state.write(stateFile);
-  return OpenedMetadata(store, needsRebuild, events);
+  return OpenedMetadata(
+    store,
+    MetadataSnapshotter(
+      store: store,
+      file: File('$path.snapshot.gz'),
+      now: clock,
+      onError: onError,
+    ),
+    events,
+    needsRebuild: needsRebuild,
+  );
 }
 
 /// The quarantined database files beside [name] in [directory], without their

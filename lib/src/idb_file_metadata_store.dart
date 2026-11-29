@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/src/snapshot_lookup.dart';
 import 'package:idb_shim/idb_shim.dart';
 
 /// The key of the metadata the store keeps as fields, when it was last read.
@@ -39,12 +40,15 @@ class IdbFileMetadataStore implements FileMetadataStore {
   /// [createSchema].
   ///
   /// [useWindow] is how long [noteUse] ignores a second use of one object: a screen that
-  /// shows an image a hundred times writes it once. [onError] is told of a use that
-  /// could not be recorded, which never reaches the reader.
+  /// shows an image a hundred times writes it once. [rebuildGrace] is how recently a
+  /// file or a record must have been written for [rebuild] to leave it alone, since a
+  /// write in progress has the one and not yet the other. [onError] is told of a use
+  /// that could not be recorded, which never reaches the reader.
   IdbFileMetadataStore(
     this._database, {
     DateTime Function()? now,
     this._useWindow = const Duration(minutes: 1),
+    this._rebuildGrace = const Duration(minutes: 1),
     this._onError,
   }) : _now = now ?? DateTime.now;
 
@@ -77,6 +81,7 @@ class IdbFileMetadataStore implements FileMetadataStore {
     String name, {
     DateTime Function()? now,
     Duration useWindow = const Duration(minutes: 1),
+    Duration rebuildGrace = const Duration(minutes: 1),
     void Function(Object error, StackTrace stackTrace)? onError,
   }) async {
     final database = await factory.open(
@@ -88,6 +93,7 @@ class IdbFileMetadataStore implements FileMetadataStore {
       database,
       now: now,
       useWindow: useWindow,
+      rebuildGrace: rebuildGrace,
       onError: onError,
     );
   }
@@ -113,10 +119,16 @@ class IdbFileMetadataStore implements FileMetadataStore {
   final Database _database;
   final DateTime Function() _now;
   final Duration _useWindow;
+  final Duration _rebuildGrace;
   final void Function(Object error, StackTrace stackTrace)? _onError;
 
   /// When each object's last use was written, for the throttle of [noteUse].
   final Map<String, DateTime> _lastNoted = {};
+
+  /// Where a rebuild finds the latest snapshot, if there is one: what a record holds
+  /// that is not in the bytes (content type, caller metadata, use) is taken from it for
+  /// a file whose record was lost. Set by whoever keeps snapshots.
+  Future<SnapshotLookup?> Function()? snapshotSource;
 
   /// The database underneath, for a package that shares its connection.
   Database get database => _database;
@@ -132,6 +144,30 @@ class IdbFileMetadataStore implements FileMetadataStore {
     final row = await txn.objectStore(totalsStore).getObject(partition);
     await txn.completed;
     return row == null ? 0 : (row as Map)['count'] as int;
+  }
+
+  /// Every record, a page at a time in the order of the primary key, as the maps
+  /// they are stored as: what a snapshot is made of. Each page is its own
+  /// transaction, so a writer is never kept waiting for the whole export.
+  Stream<List<Map<String, Object?>>> exportRecords({
+    int pageSize = 1000,
+  }) async* {
+    Object? after;
+    while (true) {
+      final txn = _database.transaction(recordsStore, idbModeReadOnly);
+      final rows = await txn
+          .objectStore(recordsStore)
+          .getAll(
+            after == null ? null : KeyRange.lowerBound(after, true),
+            pageSize,
+          );
+      await txn.completed;
+      if (rows.isEmpty) return;
+      final page = [for (final row in rows) _asMap(row)];
+      yield page;
+      if (page.length < pageSize) return;
+      after = [page.last['partition'], page.last['key']];
+    }
   }
 
   /// Looks for what a damaged database would show, cheaply (no record is read but a
@@ -407,6 +443,36 @@ class IdbFileMetadataStore implements FileMetadataStore {
     await for (final entry in dataListing) {
       files[entry.key] = entry;
     }
+    // Anything written since this moment may be a write in progress that the listing
+    // missed or that has not committed its record yet: it is left for the next pass.
+    final cutoff = _now()
+        .subtract(_rebuildGrace)
+        .toUtc()
+        .microsecondsSinceEpoch;
+
+    // The snapshot is a file read, which cannot happen inside a transaction (a
+    // browser ends one that waits for anything but its own requests), so it is
+    // loaded first, and only if some file has no record.
+    SnapshotLookup? snapshot;
+    final source = snapshotSource;
+    if (source != null) {
+      final txn = _database.transaction(recordsStore, idbModeReadOnly);
+      final have = {
+        for (final key
+            in await txn
+                .objectStore(recordsStore)
+                .getAllKeys(_prefixRange(partition, '')))
+          (key as List)[1] as String,
+      };
+      await txn.completed;
+      final lost = files.values.any(
+        (file) =>
+            !have.contains(file.key) &&
+            file.modified.toUtc().microsecondsSinceEpoch <= cutoff,
+      );
+      if (lost) snapshot = await source();
+    }
+
     final txn = _database.transaction([
       recordsStore,
       totalsStore,
@@ -416,6 +482,7 @@ class IdbFileMetadataStore implements FileMetadataStore {
     var kept = 0;
     var dropped = 0;
     var added = 0;
+    var restored = 0;
     var bytes = 0;
     var count = 0;
     final seen = <String>{};
@@ -423,13 +490,14 @@ class IdbFileMetadataStore implements FileMetadataStore {
       final record = Map<String, Object?>.of(_asMap(raw));
       final key = record['key']! as String;
       final file = files[key];
-      if (file == null) {
+      final recent = (record['lastModified']! as int) > cutoff;
+      seen.add(key);
+      if (file == null && !recent) {
         await records.delete([partition, key]);
         dropped++;
         continue;
       }
-      seen.add(key);
-      if (record['size'] != file.size) {
+      if (file != null && !recent && record['size'] != file.size) {
         // The bytes are the truth about size and time, whatever the record says.
         record['size'] = file.size;
         record['lastModified'] = file.modified.toUtc().microsecondsSinceEpoch;
@@ -441,11 +509,16 @@ class IdbFileMetadataStore implements FileMetadataStore {
         await records.put(record);
       }
       kept++;
-      bytes += file.size;
+      bytes += record['size']! as int;
       count++;
     }
     for (final file in files.values) {
       if (seen.contains(file.key)) continue;
+      if (file.modified.toUtc().microsecondsSinceEpoch > cutoff) continue;
+      // What the bytes do not say comes from the snapshot, for the same object only.
+      final before = snapshot?.recordOf(partition, file.key);
+      final same = before != null && before.size == file.size;
+      if (same) restored++;
       await records.put(
         _toRecord(
           partition,
@@ -453,6 +526,16 @@ class IdbFileMetadataStore implements FileMetadataStore {
             key: file.key,
             size: file.size,
             lastModified: file.modified,
+            contentType: same ? before.contentType : null,
+            metadata: same
+                ? {
+                    ...before.metadata,
+                    if (before.lastAccessed != null)
+                      _accessedAtKey: '${before.lastAccessed}',
+                    if (before.accessCount > 0)
+                      _accessCountKey: '${before.accessCount}',
+                  }
+                : const {},
           ),
         ),
       );
@@ -466,7 +549,12 @@ class IdbFileMetadataStore implements FileMetadataStore {
       'count': count,
     });
     await txn.completed;
-    return RebuildReport(kept: kept, added: added, dropped: dropped);
+    return RebuildReport(
+      kept: kept,
+      added: added,
+      dropped: dropped,
+      restored: restored,
+    );
   }
 
   // ── Helpers ────────────────────────────────────────────────────────────────
