@@ -7,7 +7,7 @@
 // - listing the files (the only file work a rebuild does: one directory walk, and a
 //   look at each file's size and time), and sorting the listing;
 // - a rebuild of a database that was lost (every record to make), and one of a
-//   database in step (nothing to change), each with the listing and without it;
+//   database in sync (nothing to change), each with the listing and without it;
 // - rebuilds where 1%, 10% and 50% of the records are missing: the work that grows
 //   with what there is to put right;
 // - how many calls each operation makes to SQLite. On iOS and Android each call is a
@@ -112,15 +112,15 @@ Future<void> main(List<String> args) async {
       () => store.rebuild('files', Stream.fromIterable(listing)),
     );
 
-    // In step: nothing to change.
+    // In sync: nothing to change.
     await store.markRebuildNeeded('files');
     await time(
-      'in step, with the listing',
+      'in sync, with the listing',
       () => store.rebuild('files', listed()),
     );
     await store.markRebuildNeeded('files');
     await time(
-      'in step, the database alone',
+      'in sync, the database alone',
       () => store.rebuild('files', Stream.fromIterable(listing)),
     );
 
@@ -136,6 +136,60 @@ Future<void> main(List<String> args) async {
         () => store.rebuild('files', Stream.fromIterable(listing)),
       );
     }
+
+    // The other ways out of sync: files gone (records dropped), and files whose size
+    // changed (records corrected). Each is put back as it was after.
+    for (final percent in [1, 10, 50]) {
+      final every = 100 ~/ percent;
+      final gone = [
+        for (var i = 0; i < listing.length; i++)
+          if (i % every != 0) listing[i],
+      ];
+      await store.markRebuildNeeded('files');
+      await time(
+        '$percent% of the files gone, the database alone',
+        () => store.rebuild('files', Stream.fromIterable(gone)),
+      );
+      await store.markRebuildNeeded('files');
+      await store.rebuild('files', Stream.fromIterable(listing));
+    }
+    for (final percent in [1, 10, 50]) {
+      final every = 100 ~/ percent;
+      final resized = [
+        for (var i = 0; i < listing.length; i++)
+          i % every == 0
+              ? DataEntry(
+                  key: listing[i].key,
+                  size: listing[i].size + 1,
+                  modified: listing[i].modified,
+                )
+              : listing[i],
+      ];
+      await store.markRebuildNeeded('files');
+      await time(
+        '$percent% of the sizes changed, the database alone',
+        () => store.rebuild('files', Stream.fromIterable(resized)),
+      );
+      await store.markRebuildNeeded('files');
+      await store.rebuild('files', Stream.fromIterable(listing));
+    }
+
+    // The look in turn of a timed pass (and of an open): the next 256 records, and a
+    // look at each one's file.
+    final looks = <int>[];
+    for (var pass = 0; pass < 20; pass++) {
+      final watch = Stopwatch()..start();
+      for (final info in await store.nextToCheck('files', 256)) {
+        await files.exists(info.key);
+      }
+      looks.add(watch.elapsedMicroseconds);
+    }
+    looks.sort();
+    stdout.writeln(
+      'a look in turn at 256 records and their files: '
+      'p50 ${(looks[10] / 1000).toStringAsFixed(1)} ms, '
+      'max ${(looks.last / 1000).toStringAsFixed(1)} ms',
+    );
     await store.close();
 
     // ── Calls to SQLite ────────────────────────────────────────────────────────
@@ -154,7 +208,7 @@ Future<void> main(List<String> args) async {
         '(${(lostCalls / n).toStringAsFixed(2)} a record) $lostKinds',
       )
       ..writeln(
-        'calls, in step: $steadyCalls '
+        'calls, in sync: $steadyCalls '
         '(${(steadyCalls / n).toStringAsFixed(3)} a record)',
       );
 

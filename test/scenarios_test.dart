@@ -35,7 +35,7 @@ library;
 //   the totals are those of the records, the database passes its check, and a lookup
 //   agrees with a read.
 // - **At the end of every seed**: after a full rebuild, the files and the records are
-//   exactly in step, and every key reads as the model allows.
+//   exactly in sync, and every key reads as the model allows.
 //
 //   CELLAR_IDB_SCENARIO_SEEDS=200 dart test test/scenarios_test.dart
 //
@@ -55,7 +55,7 @@ import 'package:test/test.dart';
 
 import 'support/dying_metadata_store.dart';
 import 'support/faulty_data_store.dart';
-import 'support/in_step.dart';
+import 'support/in_sync.dart';
 
 /// The two users whose files the partition holds: a sign-out deletes one's prefix.
 const List<String> users = ['u1/', 'u2/'];
@@ -108,22 +108,48 @@ class Model {
 
   int _next = 1;
 
+  /// What happened to each key, in order, for the message of a failure.
+  final Map<String, List<String>> history = {};
+
+  /// Where the story is: the session, said in each line of [history].
+  String at = '';
+
+  void _tell(String key, String what) => (history[key] ??= []).add('$at $what');
+
   int newVersion() => _next++;
 
   Set<int?> of(String key) => allowed[key] ?? const {null};
 
   /// An operation that will leave [key] at [value] has begun.
-  void begin(String key, int? value) => allowed[key] = {...of(key), value};
+  void begin(String key, int? value, [String what = '']) {
+    _tell(key, 'begin $what $value');
+    allowed[key] = {...of(key), value};
+  }
 
   /// It was acknowledged: [key] is [value] now.
-  void settle(String key, int? value) {
+  void settle(String key, int? value, [String what = '']) {
+    _tell(key, 'acknowledged $what $value');
     allowed[key] = {value};
     outside.remove(key);
   }
 
+  /// Something outside the cache changed [key]: it may hold [values] now.
+  void changedOutside(String key, Set<int?> values, String what) {
+    _tell(key, 'outside: $what, now $values');
+    allowed[key] = values;
+    outside.add(key);
+  }
+
   /// [key] was seen to hold [value], with nothing in flight: it is that now.
   void saw(String key, int? value) {
-    expect(of(key), contains(value), reason: '$key read as $value');
+    _tell(key, 'read $value');
+    expect(
+      of(key),
+      contains(value),
+      reason:
+          '$key read as $value; its history:\n  '
+          '${history[key]?.join('\n  ')}',
+    );
     allowed[key] = {value};
   }
 }
@@ -171,7 +197,10 @@ class Gate {
 
 /// One tab: its connection to the database, its backend, and what can kill it.
 class Tab {
-  Tab(this.store, this.data, this.dying, this.backend, this.close);
+  Tab(this.name, this.store, this.data, this.dying, this.backend, this.close);
+
+  /// Which tab it is, in the story.
+  final String name;
 
   final IdbFileMetadataStore store;
   final FaultyDataStore data;
@@ -230,6 +259,7 @@ Future<void> runSeed(int seed) async {
 
     for (var session = 0; session < sessions; session++) {
       if (session > 0) {
+        model.at = 'closed';
         story.add(await betweenSessions(random, dir.path, files, model));
       }
       ahead += const Duration(minutes: 2);
@@ -245,7 +275,7 @@ Future<void> runSeed(int seed) async {
       );
     }
 
-    // Last: a full rebuild, and then everything is exactly in step.
+    // Last: a full rebuild, and then everything is exactly in sync.
     ahead += const Duration(minutes: 2);
     final opened = await openSqliteMetadataStore(
       factory: databaseFactoryFfi,
@@ -264,7 +294,7 @@ Future<void> runSeed(int seed) async {
     final listing = await files.list('')
       ..sort((a, b) => a.key.compareTo(b.key));
     await opened.store.rebuild('files', Stream.fromIterable(listing));
-    await expectInStep(files, opened.store);
+    await expectInSync(files, opened.store);
     model.outside.clear();
     await verifyKeys(backend, model, model.allowed.keys);
     await backend.dispose();
@@ -318,12 +348,11 @@ Future<String> betweenSessions(
       // A write that a kill left owed is still to be finished, from bytes that are
       // staged and not at the key: it may yet land. Only what was at the key is gone.
       final known = model.of(key);
-      if (known.length == 1) {
-        model.settle(key, null);
-      } else {
-        model.allowed[key] = {...known, null};
-      }
-      model.outside.add(key);
+      model.changedOutside(
+        key,
+        known.length == 1 ? {null} : {...known, null},
+        'the OS removed its file',
+      );
     }
     return 'the OS removed ${gone.length} files'
         '${oldestFirst ? ', oldest first' : ''}';
@@ -342,8 +371,7 @@ Future<String> betweenSessions(
     for (final key in added) {
       final v = model.newVersion();
       await files.write(key, content(v));
-      model.allowed[key] = {null, v};
-      model.outside.add(key);
+      model.changedOutside(key, {null, v}, 'a file appeared');
     }
     return '${added.length} files appeared with no record';
   }
@@ -401,7 +429,7 @@ Future<void> runSession(
       now: now,
       onError: (error, stackTrace) => errors.add((error, stackTrace)),
     );
-    tabs.add(Tab(store, data, dying, backend, store.close));
+    tabs.add(Tab('tab $t', store, data, dying, backend, store.close));
     if (t == 0) {
       // What the last session left is finished before the backend is used.
       expect(await store.owedOperations('files'), isEmpty, reason: 'owed');
@@ -409,6 +437,7 @@ Future<void> runSession(
     }
   }
   final number = story.where((line) => line.startsWith('session')).length;
+  model.at = 'session $number';
   story.add(
     [
       'session $number: $tabCount tab(s)',
@@ -429,7 +458,10 @@ Future<void> runSession(
     ];
     final count = short ? random.nextInt(4) : 5 + random.nextInt(20);
     for (var n = 0; n < count && !tab.dead; n++) {
-      if (ops++ == killAt?.op) tabs[killAt!.tab].kill();
+      if (ops++ == killAt?.op) {
+        tabs[killAt!.tab].kill();
+        story.add('  tab ${killAt.tab} killed at operation ${killAt.op}');
+      }
       try {
         await operate(random, tab, gate, mine, model, importsPath);
       } on Killed {
@@ -500,11 +532,11 @@ Future<void> operate(
           if (k.startsWith(user)) k,
       ];
       for (final k in under) {
-        model.begin(k, null);
+        model.begin(k, null, '${tab.name} sign-out of $user');
       }
       await backend.deletePrefix(user);
       for (final k in under) {
-        model.settle(k, null);
+        model.settle(k, null, '${tab.name} sign-out of $user');
       }
     });
     return;
@@ -513,28 +545,28 @@ Future<void> operate(
   await gate.shared(() async {
     if (roll < 23) {
       final v = model.newVersion();
-      model.begin(key, v);
+      model.begin(key, v, '${tab.name} write');
       await backend.write(
         key,
         content(v),
         WriteOptions(contentType: 'test/v', metadata: {'v': '$v'}),
       );
-      model.settle(key, v);
+      model.settle(key, v, '${tab.name} write');
     } else if (roll < 31) {
       final v = model.newVersion();
-      model.begin(key, v);
+      model.begin(key, v, '${tab.name} stream write');
       final bytes = content(v);
       await backend.writeStream(
         key,
         Stream.fromIterable([bytes.sublist(0, 4), bytes.sublist(4)]),
       );
-      model.settle(key, v);
+      model.settle(key, v, '${tab.name} stream write');
     } else if (roll < 36) {
       final v = model.newVersion();
       final source = File('$importsPath/$v')..writeAsBytesSync(content(v));
-      model.begin(key, v);
+      model.begin(key, v, '${tab.name} import');
       await backend.importFile(key, source.path, move: random.nextBool());
-      model.settle(key, v);
+      model.settle(key, v, '${tab.name} import');
     } else if (roll < 56) {
       try {
         model.saw(key, versionOf(await backend.read(key)));
@@ -566,9 +598,9 @@ Future<void> operate(
         );
       }
     } else if (roll < 83) {
-      model.begin(key, null);
+      model.begin(key, null, '${tab.name} delete');
       await backend.delete(key);
-      model.settle(key, null);
+      model.settle(key, null, '${tab.name} delete');
     } else if (roll < 89) {
       // A copy between two keys of this caller, from one that is settled.
       final to = mine[random.nextInt(mine.length)];
@@ -582,9 +614,9 @@ Future<void> operate(
         );
         return;
       }
-      model.begin(to, v);
+      model.begin(to, v, '${tab.name} copy from $key');
       await backend.copy(key, to);
-      model.settle(to, v);
+      model.settle(to, v, '${tab.name} copy from $key');
     } else if (roll < 94) {
       final known = model.of(key);
       if (known.length != 1 || known.single == null) return;
@@ -594,8 +626,7 @@ Future<void> operate(
       // A file removed from outside while the application runs.
       if (model.of(key).length != 1) return;
       await tab.data.inner.delete(key);
-      model.settle(key, null);
-      model.outside.add(key);
+      model.changedOutside(key, {null}, 'removed while running');
     }
   });
 }

@@ -5,7 +5,7 @@ import 'package:test/test.dart';
 /// What the journal promises once an open has finished: every record of [partition]
 /// has a file of its size at its key, every file has a record, nothing is staged,
 /// nothing is owed, and the totals are those of the records.
-Future<void> expectInStep(
+Future<void> expectInSync(
   DataStore data,
   IdbFileMetadataStore metadata, {
   String partition = 'files',

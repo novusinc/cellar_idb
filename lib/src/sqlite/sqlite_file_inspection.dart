@@ -62,6 +62,10 @@ class SqliteFileInspection {
 /// its open without an error, and one whose `__version` row has another signature, or
 /// is not exactly one row, has its bookkeeping tables dropped and made again, which
 /// loses every record's store. Neither is acceptable for the only copy of the metadata.
+///
+/// Edge case E27 (docs/DESIGN.md, section 12): found in the spike, on a real file;
+/// guarded by "loses its rows when idb_sqflite opens it, which is why it is looked at
+/// first" and the tests of `inspectSqliteFile`.
 Future<SqliteFileInspection> inspectSqliteFile(
   DatabaseFactory factory,
   String path,
@@ -69,6 +73,7 @@ Future<SqliteFileInspection> inspectSqliteFile(
   if (!File(path).existsSync()) {
     return const SqliteFileInspection(SqliteFileState.missing);
   }
+  // Edge case E25 (docs/DESIGN.md, section 12): see [_rollBack].
   if (File('$path-journal').existsSync()) await _rollBack(factory, path);
   Database? database;
   try {
@@ -139,6 +144,12 @@ Future<SqliteFileInspection> inspectSqliteFile(
 /// does; this opens the file with plain sqflite, which does nothing else (no version,
 /// no hook), and reads one value. A file that is not a database fails here as it would
 /// have anyway, and the inspection that follows says so.
+///
+/// Edge case E25 (docs/DESIGN.md, section 12): without it, a crash in the middle of a
+/// commit cost a healthy database (set aside, rebuilt, and what the snapshot did not
+/// have lost). Found by the kill test, which did it now and then; guarded by "a kill
+/// in the middle of a transaction is rolled back at the next open, and the database is
+/// kept".
 Future<void> _rollBack(DatabaseFactory factory, String path) async {
   Database? database;
   try {

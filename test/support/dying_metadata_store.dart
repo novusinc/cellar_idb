@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/cellar_idb.dart';
@@ -18,6 +20,10 @@ class DyingMetadataStore implements JournaledMetadataStore {
 
   /// Whether it has died.
   bool dead = false;
+
+  /// When set, a commit of staged bytes waits for it before it happens: a commit that
+  /// is slow to come (a database another tab keeps busy, a process suspended).
+  Completer<void>? holdCommit;
 
   Future<T> _alive<T>(Future<T> Function() call) async {
     if (dead) throw Killed();
@@ -107,7 +113,10 @@ class DyingMetadataStore implements JournaledMetadataStore {
     String partition,
     ObjectInfo info, {
     required String staged,
-  }) => _alive(() => inner.commitStaged(partition, info, staged: staged));
+  }) => _alive(() async {
+    await holdCommit?.future;
+    return inner.commitStaged(partition, info, staged: staged);
+  });
 
   @override
   Future<int> removeLogged(String partition, String key) =>
@@ -120,6 +129,13 @@ class DyingMetadataStore implements JournaledMetadataStore {
   @override
   Future<JournalEntry?> entry(String partition, String key) =>
       _alive(() => inner.entry(partition, key));
+
+  @override
+  Future<bool> removeIfUnchanged(
+    String partition,
+    String key,
+    JournalEntry seen,
+  ) => _alive(() => inner.removeIfUnchanged(partition, key, seen));
 
   @override
   Future<Map<String, String?>> stagedUnder(String partition, String prefix) =>
@@ -167,6 +183,13 @@ class DyingMetadataStore implements JournaledMetadataStore {
   @override
   Future<void> markRebuildNeeded(String partition) =>
       _alive(() => inner.markRebuildNeeded(partition));
+
+  @override
+  Future<int> count(String partition) => _alive(() => inner.count(partition));
+
+  @override
+  Future<List<ObjectInfo>> nextToCheck(String partition, int limit) =>
+      _alive(() => inner.nextToCheck(partition, limit));
 
   @override
   Future<bool> adopt(String partition, DataEntry file) =>

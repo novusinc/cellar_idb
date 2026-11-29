@@ -10,7 +10,7 @@ import 'package:test/test.dart';
 import 'support/engines.dart';
 import 'support/engines_io.dart';
 import 'support/faulty_data_store.dart';
-import 'support/in_step.dart';
+import 'support/in_sync.dart';
 
 Uint8List bytes(int n, [int seed = 0]) =>
     Uint8List.fromList(List.generate(n, (i) => (i + seed) & 0xff));
@@ -92,7 +92,7 @@ void main() {
         expect(await next.exists('k'), isFalse);
         expect(await disk().list(''), isEmpty);
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -115,7 +115,7 @@ void main() {
 
         expect(await next.read('k'), bytes(10, 1));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -138,7 +138,7 @@ void main() {
 
         expect(await next.read('k'), bytes(20, 2));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -157,7 +157,7 @@ void main() {
 
         expect(await disk().exists('k'), isFalse);
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -178,7 +178,7 @@ void main() {
         expect((await disk().list('')).map((e) => e.key), ['b/1']);
         expect(await next.read('b/1'), bytes(4));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -194,7 +194,7 @@ void main() {
 
         expect(await next.read('k'), bytes(10, 1));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -213,7 +213,7 @@ void main() {
 
         expect(await next.read('k'), bytes(30, 3));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -267,7 +267,7 @@ void main() {
         expect(await next.read('k'), bytes(20, 2));
         expect(await next.read('other'), bytes(5, 5));
         await next.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -281,7 +281,7 @@ void main() {
       expect(await next.read('a'), bytes(10, 1));
       expect(await next.read('b'), bytes(20, 2));
       await next.dispose();
-      await expectInStep(disk(), metadata);
+      await expectInSync(disk(), metadata);
     });
 
     test('a record that cannot be committed leaves no bytes behind', () async {
@@ -292,7 +292,7 @@ void main() {
 
       expect(await dying.read('k'), bytes(10, 1));
       await dying.dispose();
-      await expectInStep(disk(), metadata);
+      await expectInSync(disk(), metadata);
     });
 
     test(
@@ -318,7 +318,7 @@ void main() {
         );
         expect(await dying.exists('k'), isFalse);
         await dying.dispose();
-        await expectInStep(disk(), metadata);
+        await expectInSync(disk(), metadata);
       },
     );
 
@@ -332,7 +332,7 @@ void main() {
 
       expect(await dying.read('k'), bytes(10, 1));
       await dying.dispose();
-      await expectInStep(disk(), metadata);
+      await expectInSync(disk(), metadata);
     });
 
     test(

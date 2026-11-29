@@ -36,6 +36,10 @@ class DatabaseDowngradeRefused implements Exception {
 /// one (a rollback, or a second app on the same file). This factory replaces that hook
 /// with a refusal that throws [DatabaseDowngradeRefused] and leaves the file alone. It
 /// is handed to `getIdbFactorySqflite` in place of the platform's factory.
+///
+/// Edge case E26 (docs/DESIGN.md, section 12): found in the spike, on a real file;
+/// guarded by "is emptied by idb_sqflite without an error, which is why there is a
+/// guard" and "is refused by the guarded factory, and every row is still there".
 class GuardedDatabaseFactory implements DatabaseFactory {
   /// A factory that opens through [inner].
   const GuardedDatabaseFactory(this.inner);

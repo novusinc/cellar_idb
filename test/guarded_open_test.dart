@@ -192,6 +192,26 @@ void main() {
       await opened.store.close();
     });
 
+    test('a file set aside leaves no journal beside the new database', () async {
+      // Left beside the path, a journal would be taken by SQLite for the new
+      // database's, and rolled back into it. The look rolls one back first (E25),
+      // and the set-aside moves whatever is left with the file (E29).
+      File(path).writeAsStringSync('not a database ' * 200);
+      File('$path-journal').writeAsBytesSync(List.filled(4096, 7));
+      final opened = await open();
+      expect(
+        kinds(opened),
+        contains(MetadataOpenEventKind.quarantinedNotADatabase),
+      );
+      expect(
+        File('$path-journal').existsSync() &&
+            File('$path-journal').lengthSync() == 4096,
+        isFalse,
+        reason: 'the old journal is not beside the new database',
+      );
+      await opened.store.close();
+    });
+
     test('only the newest quarantined file is kept', () async {
       for (var i = 0; i < 3; i++) {
         File(path).writeAsStringSync('not a database $i ' * 200);

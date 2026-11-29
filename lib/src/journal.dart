@@ -2,7 +2,7 @@ import 'package:cellar/cellar_lowlevel.dart';
 
 /// A file operation the database says is owed: the file of [key], or the files under
 /// [prefix], may not yet be what the records say. It is written in the transaction that
-/// changes the record, and cleared once the files have been brought into line.
+/// changes the record, and cleared once the files match their records.
 ///
 /// It names a place and not an action. What is owed is always "make the file match the
 /// record as it is now": promote the staged bytes the record names, or delete the file
@@ -54,7 +54,7 @@ class JournalEntry {
 }
 
 /// A [FileMetadataStore] that is also the journal of the file operations its records
-/// imply, which is what lets a backend keep a file and its record in step across a
+/// imply, which is what lets a backend keep a file and its record in sync across a
 /// crash without ever listing the files.
 ///
 /// The rule a backend follows with it:
@@ -63,7 +63,7 @@ class JournalEntry {
 /// 2. **One transaction** writes the record (naming the staged bytes), the partition's
 ///    total and a note that the key's file is owed ([commitStaged]); a delete removes
 ///    the record and writes the same note ([removeLogged]).
-/// 3. The file is brought into line (the staged bytes renamed over the key, or the
+/// 3. The file is made to match the record (the staged bytes renamed over the key, or the
 ///    file deleted), and the note cleared ([clearOperations]).
 ///
 /// A process that dies after step 2 leaves the note; the next open reads the notes
@@ -95,6 +95,16 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
 
   /// The record of [key] in [partition] and the staged object it names, or null.
   Future<JournalEntry?> entry(String partition, String key);
+
+  /// Removes the record of [key] in [partition] if it is still the one [seen] (the same
+  /// staged object, size and time), in one transaction, and takes its size off the
+  /// total. Returns whether it did. For a record judged lost (its file gone): a write
+  /// committed since the judgement has a record of its own, which must stay.
+  Future<bool> removeIfUnchanged(
+    String partition,
+    String key,
+    JournalEntry seen,
+  );
 
   /// For every record of [partition] whose key starts with [prefix], the staged object
   /// it names (null when it names none).
@@ -129,19 +139,19 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// Whether a note is owed for [key] in [partition], or for a prefix it starts with.
   Future<bool> isOwed(String partition, String key);
 
-  /// Clears the notes [ids]: their files are in line.
+  /// Clears the notes [ids]: their files are in sync.
   Future<void> clearOperations(Iterable<int> ids);
 
-  /// Brings the records of [partition] into line with its files, [dataListing], which
+  /// Brings the records of [partition] in sync with its files, [dataListing], which
   /// must be **in the order of the keys** and **taken after the rebuild became
   /// pending** (the database is new, or [markRebuildNeeded] was called). It changes only
   /// what differs, and leaves alone every key the cache changed while the rebuild was
-  /// pending and every key with a file operation owed: the journal keeps those in step,
+  /// pending and every key with a file operation owed: the journal keeps those in sync,
   /// and the listing may be older than they are. In pages that write at most [pageSize]
   /// records, each its own transaction, with [pause] between them; how far it got is
   /// written down with each page, so a rebuild that is cut short takes up where it
   /// stopped the next time. [stop], asked between pages, ends this run early. A
-  /// partition that is in line is left as it is. One runner at a time, across every
+  /// partition that is in sync is left as it is. One runner at a time, across every
   /// connection to the database; with [takeOver], a lease another runner left is taken
   /// all the same, for a caller that knows no other runner is alive (one process owns
   /// the database, and the last one was killed). The report is of the whole rebuild,
@@ -168,6 +178,16 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// it before the listing for the rebuild is taken.
   Future<void> markRebuildNeeded(String partition);
 
+  /// The next [limit] records of [partition] after where the last call stopped, in the
+  /// order of the keys, going round to the first after the last; and moves that place
+  /// on, in the same transaction. For a look at every record's file in turn, however
+  /// many there are and however short the sessions. None while the partition's rebuild
+  /// is pending (the rebuild looks at every one).
+  Future<List<ObjectInfo>> nextToCheck(String partition, int limit);
+
+  /// The number of records in [partition], from its totals row (one read).
+  Future<int> count(String partition);
+
   /// Makes a record for the file [file] of [partition], if it has none, its rebuild is
   /// pending, and the cache has not changed the key since (nor owes it a file
   /// operation), taking from the latest snapshot what the bytes do not say. Returns
@@ -192,7 +212,7 @@ class RebuildState {
     required this.soFar,
   });
 
-  /// Whether the records of the partition have been brought into line with its files
+  /// Whether the records of the partition have been brought in sync with its files
   /// since this database was made (or since they were last said to need it).
   final bool done;
 

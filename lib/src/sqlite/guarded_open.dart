@@ -81,7 +81,9 @@ class OpenedMetadata {
     store.snapshotSource = snapshotter.read;
     // A database that was just made is empty until its partitions are rebuilt, and a
     // snapshot of it would replace the one the rebuilds restore from. So nothing is
-    // written until a rebuild has been begun and none is unfinished.
+    // written until a rebuild has been begun and none is unfinished. Edge case E22
+    // (docs/DESIGN.md, section 12); guarded by "the new database does not replace the
+    // snapshot before its records are back".
     var waitingForFirstRebuild = isNew;
     snapshotter.holdWhile = () async {
       if (await store.anyRebuildUnfinished()) return true;
@@ -197,6 +199,12 @@ Future<OpenedMetadata> openSqliteMetadataStore({
       '',
     );
     final target = '$path.quarantined-$stamp';
+    // The journal goes with the file. Edge case E29 (docs/DESIGN.md, section 12): a
+    // rollback journal left beside the path would be taken by SQLite for the new
+    // database's, and rolled back into it. Defence in depth: the look rolls a journal
+    // back first (E25), so this moves one only when that could not. No test reaches
+    // it alone; "a file set aside leaves no journal beside the new database" checks
+    // the outcome.
     for (final suffix in const ['', '-journal', '-wal', '-shm']) {
       final from = File('$path$suffix');
       if (from.existsSync()) from.renameSync('$target$suffix');
@@ -232,6 +240,9 @@ Future<OpenedMetadata> openSqliteMetadataStore({
       isNew = true;
     case SqliteFileState.ok:
       if (state.format != format) {
+        // Edge case E28 (docs/DESIGN.md, section 12): the copy aside before the first
+        // open after a change of format. After the inspection, which has rolled back
+        // any journal (E25), so the copy is of a whole database.
         File(path).copySync(copyPath);
         state
           ..copyMadeAt = clock()

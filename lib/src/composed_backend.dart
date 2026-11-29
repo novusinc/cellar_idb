@@ -13,14 +13,14 @@ const List<String> _useKeys = ['cellar.accessedAt', 'cellar.accessCount'];
 /// the browser's OPFS) and whose records, one per object, are in a
 /// [JournaledMetadataStore].
 ///
-/// **A file and its record are kept in step by the database, not by comparing them.**
+/// **A file and its record are kept in sync by the database, not by comparing them.**
 /// A file write and a database commit cannot be one atomic step, so the database, which
 /// is transactional, is also the journal of what the files owe it:
 ///
 /// 1. New bytes are **staged**: they are in the data store, at no key and in no listing.
 /// 2. **One transaction** writes the record, the partition's total and a note that the
 ///    key's file is owed. A delete removes the record and writes the same note.
-/// 3. The file is brought into line with the record as it is now (the staged bytes are
+/// 3. The file is made to match the record as it is now (the staged bytes are
 ///    renamed over the key, or the file is deleted) and the note is cleared.
 ///
 /// A process killed after step 2 leaves the note, and [open] does step 3 before the
@@ -94,11 +94,11 @@ class ComposedBackend
   /// [onRebuilt] is told.
   ///
   /// **A look for files removed from outside, when it is not.** With [checkOnOpen], the
-  /// default, `open` looks at a few of the oldest records ([reconcileSample]) for a file
-  /// that is gone, which is what the OS clearing a cache folder while the application
-  /// was closed leaves, and starts a rebuild if one is. It costs a read of an index and
-  /// a look at [reconcileSample] files. The lifecycle's first timed pass ([reconcile])
-  /// comes only after its interval, which a short session never reaches.
+  /// default, `open` makes the same checks as each timed pass ([reconcile]): the
+  /// [reconcileSample] oldest records, before it returns, and the next [rollingSample]
+  /// in turn, in the background ([checked]). The OS clears cache folders while the
+  /// application is closed, and the lifecycle's first timed pass comes only after its
+  /// interval, which a short session never reaches.
   ///
   /// [onError] is told of what failed without failing a caller. [onLost] is told of a
   /// record that was dropped because its file was gone.
@@ -131,7 +131,8 @@ class ComposedBackend
     if (!(await metadata.rebuildState(partition)).done) {
       backend._startRebuild();
     } else if (checkOnOpen) {
-      await backend._spotCheck();
+      await backend._checkOldest();
+      backend._checking = backend._checkInTurn();
     }
     return backend;
   }
@@ -184,6 +185,12 @@ class ComposedBackend
           // cache changes from here on is noted, and left alone by the rebuild.
           // With no grace, one process owns the stores (see open): a lease left
           // from before is a dead process's, and is taken.
+          //
+          // Edge case E16 (docs/DESIGN.md, section 12): without this, a relaunch after
+          // a crash in the middle of a rebuild waited for the dead process's lease to
+          // run out (30 s) before it went on. Found by the kill test; guarded by "an
+          // open where one process owns the stores takes up a rebuild whose runner was
+          // killed, without waiting for its lease".
           final takeOver = _staleAfter == Duration.zero;
           var state = await _metadata.rebuildState(partition);
           if (!state.done && (takeOver || !state.heldElsewhere)) {
@@ -203,12 +210,13 @@ class ComposedBackend
           }
           if (isDisposed) return null;
           if (state.heldElsewhere) {
-            // Another tab or process runs it. Look again once its lease could have run
-            // out: it may have finished, or died.
+            // Another tab or process runs it (edge case E15). Look again once its lease
+            // could have run out: it may have finished, or died.
             _rebuildRetry = Timer(rebuildLease, _startRebuild);
             return null;
           }
-          // Marked needed again while it ran: again, with a new listing.
+          // Marked needed again while it ran (edge case E14): again, with a new
+          // listing, since the old one may be from before the mark.
         }
         return null;
       } catch (error, stackTrace) {
@@ -225,6 +233,12 @@ class ComposedBackend
   /// read in), **listed when the stream is listened to**: the store listens once it has
   /// taken the rebuild, so the listing is from after the rebuild it is for was marked,
   /// and a mark that comes later is seen at the next page.
+  ///
+  /// Edge case E14 (docs/DESIGN.md, section 12): listed before the rebuild was taken, a
+  /// mark landing in between let the run take the new generation with a listing from
+  /// before it, and a file deleted in that moment came back as a record with no file.
+  /// Found by a test; guarded by "a listing is taken after the rebuild it is for is
+  /// taken, so a mark that comes between is never missed".
   Stream<DataEntry> _listing() async* {
     final files = await _data.list('')
       ..sort((a, b) => a.key.compareTo(b.key));
@@ -245,12 +259,18 @@ class ComposedBackend
 
   /// Keys whose file operation failed (a disk error), with the notes that are still
   /// owed for them: their record is committed, so the next read tries again first.
+  /// Edge case E5 (docs/DESIGN.md, section 12); guarded by "a promotion that fails is
+  /// done again by the next read".
   final Map<String, List<int>> _unsettled = {};
 
   /// The staged objects this backend is in the middle of committing: never swept.
+  /// Edge case E7 (docs/DESIGN.md, section 12): `reconcile` runs `recover` while writes
+  /// are in flight, and must not discard bytes that are staged and about to be
+  /// committed, however long the commit is in coming. Guarded by "leaves alone bytes
+  /// that are staged and waiting for their commit, however old".
   final Set<String> _committing = {};
 
-  /// Notes whose files are in line, to be cleared together.
+  /// Notes whose files are in sync, to be cleared together.
   final List<int> _settled = [];
   Timer? _clearTimer;
 
@@ -264,6 +284,12 @@ class ComposedBackend
   /// Makes the file at [key] what its record says, as the record is now: the staged
   /// bytes it names are renamed over the key, or, with no record, the file is deleted.
   /// Returns the staged object the record names, if any.
+  ///
+  /// Edge case E9 (docs/DESIGN.md, section 12): a note names a place, not an action.
+  /// Replayed as actions ("put these bytes", "delete that file") in order, the notes of
+  /// a key written, deleted and written again undid the last write. Found while
+  /// designing the journal; guarded by "notes left for a key that was deleted and
+  /// written again do not undo the last write".
   Future<String?> _settle(String key) async {
     final entry = await _metadata.entry(partition, key);
     if (entry == null) {
@@ -289,6 +315,9 @@ class ComposedBackend
     }
     // The files are listed first and the records read after: a file that is listed has
     // had its record since before the listing, unless the record was removed.
+    // Edge case E8 (docs/DESIGN.md, section 12): read the other way round, a write that
+    // landed under the prefix in between lost its file. Guarded by "a prefix delete and
+    // a write under it, in either order, end in sync".
     final files = await _data.list(prefix);
     final current = await _metadata.stagedUnder(partition, prefix);
     for (final file in files) {
@@ -343,6 +372,12 @@ class ComposedBackend
 
   /// Waits until no file operation is waiting or running for [key], and does again
   /// one that failed.
+  ///
+  /// Edge case E4 (docs/DESIGN.md, section 12): between a commit and its rename the key
+  /// still holds the previous bytes, and a read that did not wait would return them
+  /// under the new record. Guarded by "a read of a key waits for the file operation
+  /// owed for it, and sees the new bytes" (a test written when a mutation showed none
+  /// overlapped a read with its write).
   Future<void> _ready(String key) async {
     while (_busyKeys.containsKey(key) || _busyPrefixes.any(key.startsWith)) {
       await _queue;
@@ -395,6 +430,10 @@ class ComposedBackend
     // nothing names it. But a record may name it all the same: a rename is not on the
     // disk the moment it returns, and a power cut can undo one whose note was already
     // cleared. So the records are asked before anything is thrown away.
+    //
+    // Edge case E1 (docs/DESIGN.md, section 12). Found while writing the design down;
+    // guarded by "a power cut that undid a rename after its note was cleared: the
+    // staged bytes are put in place, not thrown away".
     final left = [
       for (final staged in await _data.listStaged())
         if (!_committing.contains(staged.id) &&
@@ -469,7 +508,8 @@ class ComposedBackend
       options.contentType,
       options.metadata,
       // A file that was moved in goes back where it was if its record cannot be
-      // written: it may be the only copy.
+      // written: it may be the only copy. Edge case E3 (docs/DESIGN.md, section 12);
+      // guarded by "a file moved in is given back when its record cannot be committed".
       giveBackTo: move ? path : null,
     );
   }
@@ -516,6 +556,8 @@ class ComposedBackend
       final current = await _afterCommit(key: key, note: note);
       // Another write, or a delete, of the key was committed before these bytes
       // were put there: the record names other bytes, and these are nobody's.
+      // Edge case E2 (docs/DESIGN.md, section 12); guarded by "writes, overwrites,
+      // deletes and copies of a few keys, all at once".
       if (current != staged.id) await _data.discardStaged(staged.id);
       if (_listeners.isNotEmpty) await _tellGrowth(before);
     } finally {
@@ -531,7 +573,9 @@ class ComposedBackend
     await _ready(key);
     try {
       // Not `yield*`: that hands the stream's error to the listener without this
-      // function ever seeing it.
+      // function ever seeing it, so a lost file's record was never dropped. Edge case
+      // E6 (docs/DESIGN.md, section 12); guarded by "a stream read that finds no file
+      // does the same".
       await for (final chunk in _data.readStream(key)) {
         yield chunk;
       }
@@ -559,7 +603,7 @@ class ComposedBackend
     bool exclusive = false,
   }) => _reading(key, () => _data.materialize(key, exclusive: exclusive));
 
-  /// Reads [key] with [read] once its file is in line, notes the use, and, when the
+  /// Reads [key] with [read] once its file is in sync, notes the use, and, when the
   /// file is not there, drops a record that says it is.
   Future<T> _reading<T>(String key, Future<T> Function() read) async {
     checkNotDisposed();
@@ -586,16 +630,23 @@ class ComposedBackend
         if (await _data.exists(key)) return false;
         final staged = entry.staged;
         if (staged != null) {
-          // Its bytes may still be staged: put them where they belong instead.
-          // (A statement of its own, not `staged != null && await …`: see `adopt`.)
+          // Its bytes may still be staged (a rename a power cut undid, edge case E1):
+          // put them where they belong instead of dropping the record. (A statement of
+          // its own, not `staged != null && await …`: edge case E10, see `adopt`.)
           final waiting = await _data.isStaged(staged);
           if (waiting) {
             await _data.promote(staged, key);
             return false;
           }
         }
-        await _metadata.remove(partition, key);
-        return true;
+        // Removed only if it is still the record judged lost. Edge case E32
+        // (docs/DESIGN.md, section 12): the look for lost files runs beside the
+        // callers, and a write of the key commits its record outside this queue (only
+        // its rename waits here). Removed by key, that new record went, the write's
+        // rename then found no record and deleted its bytes: an acknowledged write
+        // lost. Found by a scenario seed under load; guarded by "a look for lost files
+        // does not drop the record of a write committed meanwhile".
+        return _metadata.removeIfUnchanged(partition, key, entry);
       });
       if (lost) _onLost?.call(key);
     } catch (error, stackTrace) {
@@ -618,7 +669,9 @@ class ComposedBackend
     if (info != null || !_rebuildPending) return info;
     // No record, and the rebuild has not finished: the record may be one that was
     // lost with the database. If the file is there, its record is made now, and the
-    // caller is not told that an object it has is missing.
+    // caller is not told that an object it has is missing. Edge case E18 (docs/DESIGN.md,
+    // section 12); guarded by "an object looked up before the rebuild reaches it is
+    // found, and its record made there and then".
     final file = await _data.stat(key);
     if (file == null) return null;
     await _metadata.adopt(partition, file);
@@ -659,12 +712,19 @@ class ComposedBackend
 
   /// While the rebuild is pending, makes the record of [key] now if its file is there
   /// and its record is not back yet, for an operation that changes the record.
+  ///
+  /// Edge case E18 (docs/DESIGN.md, section 12): without it, a metadata change of an
+  /// object the rebuild had not reached failed as not found. Found by the scenario
+  /// tests' model; guarded by "while a lost database is rebuilt, a delete of an object
+  /// whose record is not back yet stays deleted".
   Future<void> _bringBack(String key) async {
     if (_rebuildPending) await head(key);
   }
 
   // ── Delete and copy ────────────────────────────────────────────────────────
 
+  /// Always settles the key, whether a record was removed or not: edge case E17
+  /// (docs/DESIGN.md, section 12), see `JournaledMetadataStore.removeLogged`.
   @override
   Future<void> delete(String key) async {
     checkNotDisposed();
@@ -684,7 +744,7 @@ class ComposedBackend
     checkNotDisposed();
     validateKey(destKey);
     // A lookup, which finds the source while the rebuild has not brought its record
-    // back yet.
+    // back yet (edge case E18: a copy of such an object failed as not found).
     final info = await head(sourceKey);
     if (info == null) throw FileNotFoundError(sourceKey);
     if (sourceKey == destKey) return;
@@ -718,6 +778,7 @@ class ComposedBackend
     _clearTimer = null;
     _rebuildRetry?.cancel();
     _rebuildRetry = null;
+    await _checking;
     // A rebuild stops at its next page, and has written down where.
     await _rebuilding;
     await _queue;
@@ -793,16 +854,55 @@ class ComposedBackend
     }
   }
 
-  /// How many records [reconcile], and [open], look at, to notice files that were
-  /// removed from outside.
+  // ── Files removed from outside ─────────────────────────────────────────────
+  //
+  // The journal keeps every change the cache makes in sync; nothing it does can leave a
+  // record without its file. What it cannot see is a file removed from outside: the OS
+  // clearing a cache folder, a cleaner, a user. Three things look for those, each cheap:
+  //
+  // - every read: one that finds no file drops the record (`_dropIfLost`);
+  // - the oldest records, at every open and every timed pass ([_checkOldest]): a purge
+  //   of a cache folder takes everything, or the oldest first, so a handful tells;
+  // - the next records in turn, at every open and every timed pass ([_checkInTurn]):
+  //   files removed here and there, which no sample of the oldest would see. Where it
+  //   stopped is kept in the database, so every record's file is looked at in turn,
+  //   however many there are and however short the sessions.
+  //
+  // A few files gone are dropped one by one. Many gone means a purge, and the partition
+  // is rebuilt (a walk of every file and record, which is what finds the rest).
+
+  /// How many of the oldest records [open] and [reconcile] look at for a purge. At the
+  /// open as well as on a timer: edge case E30 (docs/DESIGN.md, section 12), the OS
+  /// clears caches while the application is closed and a short session never reaches
+  /// the first timed pass. Guarded by "files the OS removed while the application was
+  /// closed are noticed at the next open".
   static const int reconcileSample = 16;
 
+  /// The fewest records [open] and [reconcile] look at in turn, after where the last
+  /// look stopped. A look takes a fiftieth of the partition, between this and
+  /// [rollingSampleMost], so that a partition of up to 204,800 records is gone round in
+  /// at most 50 looks. Measured here: 256 records and their files in about 5 ms.
+  ///
+  /// Edge case E31 (docs/DESIGN.md, section 12): a sample of the oldest alone almost
+  /// never sees files removed here and there in a large partition. Raised by the owner;
+  /// guarded by "files removed from outside here and there are found in turn, and
+  /// dropped without a rebuild".
+  static const int rollingSample = 256;
+
+  /// The most records a look in turn takes (about 80 ms here).
+  static const int rollingSampleMost = 4096;
+
+  /// The look in turn that [open] started in the background, if it is still going.
+  Future<void>? _checking;
+
+  /// Completes when the look in turn that [open] started is done.
+  Future<void> get checked => _checking ?? Future.value();
+
   /// Called by the lifecycle before each timed pass. The journal keeps the files and
-  /// the records in step, so there is nothing to compare; this does what only time
+  /// the records in sync, so there is nothing to compare; this does what only time
   /// reveals. It finishes what a process that died (another tab) left owed for more
-  /// than a minute, and it looks at a few of the oldest records for files that were
-  /// removed from outside (the OS clearing a cache folder) ([_spotCheck]). It also takes
-  /// up a rebuild that was cut short or failed.
+  /// than a minute, looks for files removed from outside ([_checkOldest],
+  /// [_checkInTurn]), and takes up a rebuild that was cut short or failed.
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
@@ -810,37 +910,65 @@ class ComposedBackend
         ? _staleAfter
         : const Duration(minutes: 1);
     await recover(olderThan: grace);
-    await _spotCheck();
+    await _checkOldest();
+    await _checkInTurn();
     // Taken up here too when an earlier run was cut short or failed.
     final state = await _metadata.rebuildState(partition);
     if (!state.done) _startRebuild();
   }
 
   /// Looks at the [reconcileSample] oldest records for a file that is gone. If one is,
-  /// it drops that record, and since such a purge rarely takes one file, it marks the
-  /// partition's rebuild needed and starts it in the background ([rebuilt]). Never
-  /// throws: what fails is told to `onError`, and the next pass looks again.
-  Future<void> _spotCheck() async {
+  /// its record is dropped, and, since a purge of a cache folder rarely takes one file,
+  /// the partition is rebuilt. Never throws: what fails is told to `onError`, and the
+  /// next look tries again.
+  Future<void> _checkOldest() async {
     try {
-      final sample = await _metadata.candidates(
+      final oldest = await _metadata.candidates(
         partitions: {partition},
         order: EvictionOrder.oldestWritten,
         limit: reconcileSample,
       );
-      var lost = false;
-      for (final info in sample) {
-        if (_busyKeys.containsKey(info.key)) continue;
-        if (await _data.exists(info.key)) continue;
-        await _dropIfLost(info.key);
-        lost = true;
-      }
-      if (!lost) return;
-      // Marked before the listing is taken (see markRebuildNeeded).
-      await _metadata.markRebuildNeeded(partition);
-      _startRebuild();
+      if (await _dropLost(oldest) > 0) await _rebuildAfterLoss();
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
     }
+  }
+
+  /// Looks at the next records in turn (a fiftieth of the partition, between
+  /// [rollingSample] and [rollingSampleMost]) for a file that is gone, and drops the
+  /// record of each. When more than one in sixteen is gone, files went in bulk, and the
+  /// partition is rebuilt. Never throws.
+  Future<void> _checkInTurn() async {
+    try {
+      final records = await _metadata.count(partition);
+      final take = (records ~/ 50).clamp(rollingSample, rollingSampleMost);
+      final next = await _metadata.nextToCheck(partition, take);
+      final lost = await _dropLost(next);
+      if (lost > 0 && lost * 16 > next.length) await _rebuildAfterLoss();
+    } catch (error, stackTrace) {
+      _onError?.call(error, stackTrace);
+    }
+  }
+
+  /// Drops the record of each of [sample] whose file is gone, and returns how many.
+  Future<int> _dropLost(List<ObjectInfo> sample) async {
+    var lost = 0;
+    for (final info in sample) {
+      if (isDisposed) break;
+      if (_busyKeys.containsKey(info.key)) continue;
+      if (await _data.exists(info.key)) continue;
+      await _dropIfLost(info.key);
+      lost++;
+    }
+    return lost;
+  }
+
+  /// Marks the partition for a rebuild, before the listing is taken (see
+  /// `markRebuildNeeded`), and starts it in the background ([rebuilt]).
+  Future<void> _rebuildAfterLoss() async {
+    if (isDisposed) return;
+    await _metadata.markRebuildNeeded(partition);
+    _startRebuild();
   }
 
   @override

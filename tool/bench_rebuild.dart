@@ -94,7 +94,7 @@ Future<void> main(List<String> args) async {
     }
 
     await run('full');
-    // A partition that is in line is walked again only once it is marked.
+    // A partition that is in sync is walked again only once it is marked.
     await store.markRebuildNeeded('files');
     await run('steady');
     await store.close();

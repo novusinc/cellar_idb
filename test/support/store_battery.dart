@@ -1180,7 +1180,7 @@ void runStoreBattery(Engine engine) {
         },
       );
 
-      test('a partition that is in line is left as it is', () async {
+      test('a partition that is in sync is left as it is', () async {
         await store.rebuild('files', Stream.fromIterable(files(3)));
         final again = await store.rebuild(
           'files',
@@ -1361,6 +1361,62 @@ void runStoreBattery(Engine engine) {
           expect((await store.rebuildState('files')).done, isTrue);
         },
       );
+
+      group('nextToCheck', () {
+        String key3(int i) => 'k${i.toString().padLeft(3, '0')}';
+
+        setUp(() async {
+          await store.rebuild('files', Stream.fromIterable(const []));
+          for (var i = 0; i < 600; i++) {
+            await store.commit('files', info(key3(i), size: 1));
+          }
+        });
+
+        List<String> keysOf(List<ObjectInfo> infos) => [
+          for (final info in infos) info.key,
+        ];
+
+        test(
+          'goes round the partition in turn, and remembers where across opens',
+          () async {
+            expect(keysOf(await store.nextToCheck('files', 256)), [
+              for (var i = 0; i < 256; i++) key3(i),
+            ]);
+            expect(keysOf(await store.nextToCheck('files', 256)), [
+              for (var i = 256; i < 512; i++) key3(i),
+            ]);
+            await store.close();
+            store = await IdbFileMetadataStore.open(
+              factory,
+              'meta.db',
+              now: () => now,
+            );
+            // The last 88, then round again from the first.
+            expect(keysOf(await store.nextToCheck('files', 256)), [
+              for (var i = 512; i < 600; i++) key3(i),
+              for (var i = 0; i < 168; i++) key3(i),
+            ]);
+          },
+        );
+
+        test('gives nothing while the rebuild is pending', () async {
+          await store.markRebuildNeeded('files');
+          expect(await store.nextToCheck('files', 256), isEmpty);
+        });
+
+        test('starts again from the first after a rebuild', () async {
+          await store.nextToCheck('files', 256);
+          await store.markRebuildNeeded('files');
+          await store.rebuild(
+            'files',
+            Stream.fromIterable([
+              for (var i = 0; i < 600; i++)
+                DataEntry(key: key3(i), size: 1, modified: at(0)),
+            ]),
+          );
+          expect((await store.nextToCheck('files', 1)).single.key, key3(0));
+        });
+      });
 
       test('adopt makes the record of one file, once', () async {
         final file = DataEntry(key: 'k', size: 9, modified: at(5));

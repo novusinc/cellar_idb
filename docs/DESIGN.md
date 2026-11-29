@@ -1,4 +1,4 @@
-# How cellar_idb keeps bytes and records in step
+# How cellar_idb keeps bytes and records in sync
 
 Created 2026-11-29 · Updated 2026-11-29 (the rebuild made exact and single-runner; a hot journal rolled back before the look)
 
@@ -14,7 +14,7 @@ metadata) is one record in a database shared by every partition. A file write an
 commit cannot be one atomic step, so the database, which is transactional, is also the
 **journal** of what the files owe it: new bytes are staged where nothing can see them, one
 transaction writes the record and a note that the key's file is owed, and the file is then
-brought into line with the record. A process killed in between leaves the note, and the next
+made to match the record. A process killed in between leaves the note, and the next
 open finishes it before the backend is used. Nothing lists a partition in normal use.
 
 ## 1. Where things live
@@ -65,7 +65,7 @@ a crash between them leaves them disagreeing:
 
 The usual repair is to compare: list the files, read the records, fix the differences. The
 first version of this package did that, at open when the database was new and every hour.
-It does not work as the way to *keep* them in step, for two reasons that were measured, not
+It does not work as the way to *keep* them in sync, for two reasons that were measured, not
 supposed.
 
 1. **It cannot be exact.** The listing is older than the comparison. A write, a delete or
@@ -78,7 +78,7 @@ supposed.
    pass held every record in memory (850 MB).
 
 So comparing is kept for one job only, repairing a database that was lost (section 6), and
-the two stores are kept in step by construction. Even that one job cannot trust a listing
+the two stores are kept in sync by construction. Even that one job cannot trust a listing
 that is older than the comparison; section 6 says how it is made exact without a clock.
 
 ## 3. The journal
@@ -94,7 +94,7 @@ The rule, for every operation that changes bytes:
    (`JournaledMetadataStore.commitStaged`). A delete removes the record and writes the same
    note (`removeLogged`); a prefix delete removes the records under the prefix and writes
    one note for the prefix.
-3. **Settle.** The file is brought into line with the record **as it is now**: read the
+3. **Settle.** The file is made to match the record **as it is now**: read the
    record; if there is one and the staged object it names is still staged, rename it over
    the key (`DataStore.promote`, one atomic rename); if there is no record, delete the file.
 4. **Clear.** The note is cleared, a moment later and many at once.
@@ -118,7 +118,7 @@ while anything below is outstanding.
 
 **Invariant.** Once `open` has returned, and at every moment the backend is idle: every
 record has a file of its size at its key, every file at a key has a record, nothing is
-staged and nothing is owed. `test/support/in_step.dart` is that sentence as code, and the
+staged and nothing is owed. `test/support/in_sync.dart` is that sentence as code, and the
 crash and kill tests end by asserting it.
 
 ### A note names a place, not an action
@@ -132,6 +132,24 @@ the record afresh and makes the file match it. So settling twice, settling late,
 settling in any order all end in the same place, and a note that is never cleared costs one
 harmless repeat at the next open. This is what lets step 4 be lazy and batched (no extra
 transaction per write), and what makes recovery a loop with no special cases.
+
+### Two kinds of note
+
+The database keeps two kinds of note, for two different questions. Both are written in the
+transaction of the change they are about, which is what makes them exact: the change and
+its note are committed together or not at all.
+
+| | A journal note (`operations`) | A change note (`changed`) |
+| --- | --- | --- |
+| Says | "the file at this key (or under this prefix) may not match its record yet" | "the cache changed this key (or prefix) after the rebuild became pending" |
+| Written | by every change of bytes: a write, a delete, a prefix delete | by every change the cache makes while the partition's rebuild is pending, and, at the mark, for every journal note still owed |
+| Read by | `recover` at the open (and the timed pass): it settles each key | the rebuild's walk: it leaves each noted key alone |
+| Cleared | once the file matches the record, a second later and many at once | all at once, in the rebuild's last transaction |
+| Normally | nearly always empty | empty: there is no rebuild |
+| Guarantees | after any kill, every record has its file and every file its record, once the open has finished | the walk never trusts a listing older than a change to a key, so it corrects only what the outside world changed |
+
+The first is what keeps the files and the records in sync; the second is what lets the
+rebuild repair the outside world's damage without undoing the cache's own work.
 
 ### Order, and readers
 
@@ -200,22 +218,44 @@ no note.
 with a grace of a minute, for what a process that died elsewhere (another tab) left owed.
 
 After `recover`, `open` takes up a rebuild that is pending (section 6), or, when there is
-none, makes the **spot check** of section 5: the sixteen oldest records, looked at for a
-file that is gone. It is a read of an index and sixteen looks at a file.
+none, makes the two looks of section 5: the sixteen oldest records, before it returns, and
+the next records in turn, in the background (`checked`). About 5 ms for 256 here.
 
 ## 5. What the journal cannot know
 
 The journal covers every change the cache makes. It cannot see changes made from outside:
 
-- **A file removed from outside** (the OS clearing a cache folder, a user, a cleaner). A
-  read that finds no file for a record drops the record, tells `onLost`, and throws
-  `FileNotFoundError`, so the cache stops offering what it does not have. **The open, and
-  each timed pass, also look at the sixteen oldest records** (the spot check); if one has
-  no file, the partition is marked for a rebuild, since such a purge rarely takes one file.
-  The open looks because the OS clears caches while the application is closed, and the
-  lifecycle's first timed pass comes an hour after the open, which a short session never
-  reaches. A partition whose files are all there costs no listing.
-- **A file put at a key from outside** is not an object. Nothing looks for one.
+- **A file removed from outside** (the OS clearing a cache folder, a user, a cleaner).
+  Three things look for one, each cheap, at the open and at every timed pass (cellar's
+  lifecycle, hourly by default):
+  - **Every read.** A read that finds no file for a record drops the record, tells
+    `onLost`, and throws `FileNotFoundError`, so the cache stops offering what it does not
+    have. Every object that is used is checked by its use.
+  - **The sixteen oldest records.** A purge of a cache folder takes everything, or the
+    oldest first (Android trims an app's cache oldest first), so sixteen of the oldest
+    tell at once. If one is gone, the partition is rebuilt: a purge rarely takes one file,
+    and the walk is what finds the rest.
+  - **The next records in turn.** Files removed here and there (a cleaner, a user, a
+    partial trim) are what no sample of the oldest would see: in a partition of thousands,
+    a sample of sixteen almost never would. So each look also takes the next records after
+    where the last look stopped (`nextToCheck`; the place is kept in the database, so it
+    survives the application closing) and looks at each one's file. A look takes a
+    fiftieth of the partition, at least 256 records and at most 4,096, so every record's
+    file is looked at within 50 looks for a partition of up to 204,800 records (a few
+    opens and timed passes a day: about a week). Measured here: 256 records and their files
+    in about 5 ms, so a look at 1,000 (a partition of 50,000) is about 20 ms, in the
+    background. A file found gone is dropped; more than one in sixteen gone means files
+    went in bulk, and the partition is rebuilt.
+
+  The open looks too, because the OS clears caches while the application is closed, and
+  the lifecycle's first timed pass comes an hour after the open, which a short session
+  never reaches. None of the three lists the folder.
+- **A file put at a key from outside** is not an object (a lookup does not find it), and is
+  only found by a rebuild, which gives it a record. A delete of its key removes it (section 3).
+- **A file changed from outside to other bytes of another size** is found by a rebuild, which
+  takes the file's size and time. One of the same size is not found at all: nothing reads
+  the bytes. The application's own verification (a digest checked on read) is what catches
+  that.
 - **The database lost or replaced.** Every file is then without a record. That is what a
   rebuild is for.
 
@@ -225,12 +265,12 @@ The journal covers every change the cache makes. It cannot see changes made from
 
 **When it runs.** Only when a partition's records may not match its files: the database is
 new (first install, where it finds nothing), it was lost or set aside and made again
-(section 8), its consistency check failed, or the spot check found files gone (section 5).
-Never as routine and never on a timer: a timed pass starts one only when its spot check
-finds a file gone. Whether one is pending is a row of the database (`rebuilds`): a
+(section 8), its consistency check failed, or the looks for files removed from outside found
+a purge (section 5). Never as routine and never on a timer: a timed pass starts one only
+when its looks find files gone in bulk. Whether one is pending is a row of the database (`rebuilds`): a
 partition with no row is pending from the start, which is exactly what a new database looks
 like, so nothing has to remember to ask for it. `markRebuildNeeded` marks a partition
-again. `rebuild` on a partition that is in line leaves it as it is.
+again. `rebuild` on a partition that is in sync leaves it as it is.
 
 **What it does.** It is a repair, not a reload: it reads the partition's files and its
 records **once, both in the order of their keys**, compares them key by key, and changes
@@ -243,7 +283,7 @@ only what differs.
 - a record whose size is not its file's takes the file's size and time;
 - a file and a record that agree need nothing.
 
-A partition that is in line costs one listing and one read of its records, and writes
+A partition that is in sync costs one listing and one read of its records, and writes
 nothing. After a lost database every file is without a record, so every record is made.
 
 ### Changes the cache makes while it walks
@@ -276,7 +316,7 @@ against the first not at all. The rule now:
 So for a key that is not noted, nothing but the outside world has changed its file or its
 record since before the listing was taken: what the listing says of the file is still
 true, and the rebuild's decision is exact. A noted key needs nothing from the rebuild,
-because the journal has kept its file and its record in step. **No clock and no grace
+because the journal has kept its file and its record in sync. **No clock and no grace
 period decide anything.** A test commits a record, moves the clock on by an hour, and lands
 its file after the listing: the record is kept.
 
@@ -300,6 +340,25 @@ which counts the records that are back so far, and `list`, which shows those.
 
 ### One runner at a time
 
+**What the lease is.** Two fields in the partition's row of `rebuilds`: which connection is
+running the rebuild (`owner`, a random id each store makes when it opens) and until when
+(`leaseUntil`). Each page writes them again in its own transaction, so a runner that is
+alive renews its lease every few milliseconds (a page is 50 records written, or 1,000 looked
+at, about 10 to 20 ms). It costs no extra write: a page writes its row anyway, to say how
+far it got, and the lease rides in it. **It restricts one thing: who runs the walk of that partition.**
+Reads, writes, deletes, lookups and evictions are not affected, in any tab; the only
+waiting a rebuild causes is for the page in hand.
+
+**Why a lease and not a lock.** A browser tab can be closed or frozen, and a process can be
+killed, without giving anything up. A lease needs nothing to be given up: it runs out.
+
+**Why 30 seconds.** Long enough that a runner that is alive never loses it: a page takes
+milliseconds, and even a stall of seconds (a garbage collection, slow storage, a tab the
+browser throttles in the background) leaves it in hand; with a pause between pages, the
+lease is three pauses when that is longer. Short enough that when a runner dies, another
+connection takes the rebuild over soon. A lease is a promise "I am working on this", so
+waiting for one that was not kept costs only time, never a wrong record.
+
 - **In one store**, a second call gets the run in hand.
 - **Across connections to one database** (browser tabs; two processes on a desktop), the
   runner holds a **lease** in the partition's row, renewed by every page. Another
@@ -308,6 +367,9 @@ which counts the records that are back so far, and `list`, which shows those.
   out, and so does every open and timed pass.
 - A runner that is killed leaves its lease, which runs out. One that is stopped (its
   backend disposed) gives it up at once.
+- **Where one process owns the database** (a phone, a desktop app: `staleAfter` zero), a
+  lease found at the open can only be a dead process's, and is taken at once (`takeOver`),
+  so a relaunch after a crash goes on with the rebuild without waiting.
 - A runner whose rebuild was **marked again** (a new generation) or **taken over** stops at
   its next page without writing; its backend begins again with a new listing.
 - A lease that ends further ahead than a lease is long was written by a clock that has
@@ -337,11 +399,15 @@ Measured over 50,000 real files of 1 KiB, SQLite on this Mac, with nothing else 
 | | The rebuild | Listing the files, within it |
 | --- | --- | --- |
 | A lost database: every record made | 12.1 s | 2.0 to 2.5 s |
-| A partition in step: nothing to change | 3.0 s | 2.0 to 2.5 s; the database's part is 0.22 s |
-| 1%, 10%, 50% of the records missing (the database's part) | 0.39 s, 1.21 s, 5.19 s | |
+| A partition in sync: nothing to change | 3.0 s | 2.0 to 2.5 s; the database's part is 0.22 s |
+| 1%, 10%, 50% of the records missing: records made (the database's part) | 0.40 s, 1.38 s, 5.97 s | |
+| 1%, 10%, 50% of the files gone: records dropped | 0.53 s, 1.32 s, 4.65 s | |
+| 1%, 10%, 50% of the sizes changed: records corrected | 0.57 s, 2.04 s, 7.81 s | |
 
 So a rebuild is **one walk** (about 0.2 s of database for 50,000 records, and about 2 s to
-list the files) **plus about 0.19 ms for each record it puts right**. It grows with the
+list the files) **plus 0.2 to 0.3 ms for each record it puts right**, whatever the
+difference: a record made (0.23 ms, a row and its four index entries), dropped (0.18 ms),
+or corrected (0.30 ms, a read and a rewrite of the row and its indexes). It grows with the
 number of files and with what there is to put right, and with nothing else. After a lost
 database it is mostly the database (80%: each record made with its four index entries, and
 a flush of the disk for each page). For a partition that needs nothing it is mostly the
@@ -355,7 +421,7 @@ them, a rebuild of 0.3 to 3 s here.
 **Energy.** The work is done once per loss of the database, and is the figures above; a
 pause between pages (`rebuildPause`) spreads it and does not reduce it. Pages smaller than
 50 would cost more, since each is a flush of the disk. Nothing runs on a timer: a timed
-pass looks at sixteen records and lists nothing.
+pass looks at a few hundred records' files and lists nothing.
 
 ### Why a page is 50 writes
 
@@ -476,7 +542,7 @@ commit is where the disk is flushed. Counted with sqflite's logger:
 | A read | none; the use it notes is one small transaction, at most once a minute for an object |
 | A delete | 26 |
 | A rebuild, for each record made | 7.3 |
-| A rebuild, for each record already in step | 0.014 |
+| A rebuild, for each record already in sync | 0.014 |
 
 Most of a write's calls are `idb_sqflite`'s translation of one IndexedDB transaction into
 SQL (a look at each object store, the index rows in a batch). They are cheap here; on a
@@ -586,10 +652,27 @@ rebuild is still its own; and even two runners at once would be wasteful, not wr
 each page decides from the database as it is, in its own transaction.
 
 **Does it run every hour?**
-No. The timed pass (cellar's lifecycle, hourly by default) and the open make the spot
-check: sixteen of the oldest records, looked at for a file that is gone. A rebuild runs only
-when that finds one, when the database is new or failed its check, or to finish one that was
-cut short.
+No. The timed pass (cellar's lifecycle, hourly by default) and the open look for files
+removed from outside: sixteen of the oldest records, and the next records in turn (section 5).
+A rebuild runs only when those find files gone in bulk, when the database is new or failed
+its check, or to finish one that was cut short.
+
+**A rebuild of a partition in sync is cheap. Why not run one at every open?**
+Its database part is cheap (0.22 s for 50,000 records here); listing the files is not
+(about 2 s for 50,000 here, one look at each file's size and time, and several times that
+on a phone), and it would hold the whole listing in memory, at every launch, while the
+application starts. It would also find nothing the journal has not already kept in sync:
+only the outside world can put a partition out of sync, and the looks of section 5 find
+that a fiftieth of the partition at a time, at milliseconds a look, so that every file is
+looked at within 50 looks instead of all of them at every launch. A rebuild does run at
+the open when one is pending.
+
+**Which differences does a rebuild put right?**
+A file with no record (it is given one), a record with no file (it is dropped), and a record
+whose size is not its file's (it takes the file's size and time). It compares sizes, not
+times: a file's time is what its record was given when it was written, and filesystems keep
+times at different precisions. It does not read the bytes, so a file replaced from outside
+by other bytes of the same size is not found.
 
 **Is anything listed in normal use?**
 No. Tests wrap the backend and the data store, count listings, and assert zero across
@@ -597,8 +680,9 @@ writes, overwrites, deletes, an eviction pass and a timed pass of a healthy part
 
 **How do I know the guarantees hold?**
 Each is a test, and each test was checked by breaking the code it guards and watching it
-fail (54 mutations; where a test passed with the guarantee broken, as five did at first,
-the test was rewritten, or one written, until it did not). `test/scenarios_test.dart` runs
+fail (64 mutations; where a test passed with the guarantee broken, as six did at first,
+the test was rewritten, or one written, until it did not). Section 12 lists every guard
+that is there for an edge case, with its test. `test/scenarios_test.dart` runs
 seeded lives of an application against a model of what may be at each key: one tab or
 two, callers writing, reading, copying, deleting and signing out at once, kills at any point
 of any operation, sessions cut short in the middle of a rebuild, files removed from outside
@@ -606,9 +690,10 @@ while it runs and while it is closed, the database deleted or corrupted, the sna
 deleted, files appearing with no record. Every read must return a version the model
 allows; after every open nothing is owed or staged; after every session that ran its course
 every record has its file and every file its record; after every seed and a full rebuild,
-everything is exactly in step. Writing its model found the delete of section 6 that a
+everything is exactly in sync. Writing its model found the delete of section 6 that a
 walk undid; running it found the delete of section 3 that left a file put there from
-outside; and the kill test, run again and again, found the journal of section 8. `test/crash_windows_test.dart` makes each kill of section 3
+outside, and, under load, the look for lost files that could drop a write's new record
+(E32); and the kill test, run again and again, found the journal of section 8. `test/crash_windows_test.dart` makes each kill of section 3
 happen with a data store that dies at a chosen step. `test/kill_test.dart` sends a real
 `SIGKILL` to a process doing concurrent writes, overwrites and deletes, six times, and
 after each asserts the invariant, that every object's bytes are those of the version its
@@ -623,3 +708,51 @@ own, `cellar_test`, so that a backend outside cellar can run it; `FileMetadataSt
 taking the partition; and the two-step write on `DataStore` (`stage`, `promote`,
 `discardStaged`, `listStaged`, `stageFile`, `returnStaged`). The one-step `write` is
 unchanged, and nothing in cellar's core depends on this package.
+
+## 12. Edge cases: code that is there because something went wrong
+
+The core of the package is short: stage, commit a record and a note, settle, clear; walk in
+key order to repair. Much of the rest is there because a test, a measurement or a question
+showed that the core alone was wrong in some case. Each such block carries a comment
+`Edge case E<n>` in the code, naming what goes wrong without it and the test that guards
+it, so that a refactor can tell the core from what protects it. **Removing one of these
+makes its test fail**: each was checked by doing exactly that, except three. E10 and E21
+show only in a browser, where the tests that found them hang or fail without them; E29 is
+defence in depth behind E25, and no test reaches it alone. Where a removal passed every
+test at first (E4, E7, E14, E19, and two kinds of test before), a test was written
+until it did not.
+
+| | Without it | Where | Found by | Guarded by the test |
+| --- | --- | --- | --- | --- |
+| E1 | A power cut undoes a rename whose note was cleared: the bytes go back to the staged folder, and the open would throw them away | `ComposedBackend.recover` (asks `keysNamingStaged`), `_dropIfLost` | writing this document | "a power cut that undid a rename after its note was cleared: the staged bytes are put in place, not thrown away" |
+| E2 | Two writes to one key at once: the one whose record lost would keep its staged bytes for ever | `ComposedBackend._commit` | design | "writes, overwrites, deletes and copies of a few keys, all at once" |
+| E3 | A file moved in (possibly the only copy) is lost when its record cannot be committed | `ComposedBackend.importFile`, `_commit` (`returnStaged`) | design | "a file moved in is given back when its record cannot be committed" |
+| E4 | A read between a commit and its rename returns the old bytes under the new record | `ComposedBackend._ready` | a mutation no test caught | "a read of a key waits for the file operation owed for it, and sees the new bytes" |
+| E5 | A rename that failed (a disk error) stays undone until the next open | `ComposedBackend._unsettled` | design | "a promotion that fails is done again by the next read" |
+| E6 | A stream read of a lost file never drops its record (`yield*` hides the error) | `ComposedBackend.readStream` | a test | "a stream read that finds no file does the same" |
+| E7 | A timed pass's recovery discards bytes a write has staged and not yet committed, when the commit is more than a minute slow: the record then names bytes that are gone | `ComposedBackend._committing` | design; a mutation no test caught | "leaves alone bytes that are staged and waiting for their commit, however old" |
+| E8 | A write under a prefix being deleted loses its file | `ComposedBackend._settlePrefix` (files listed before records are read again) | a mutation | "a prefix delete and a write under it, in either order, end in sync" |
+| E9 | Notes replayed as actions undo the last write of a key written, deleted and written again | `ComposedBackend._settle` (reads the record afresh) | design | "notes left for a key that was deleted and written again do not undo the last write" |
+| E10 | Under dart2wasm (Dart 3.14) an `await` in the right of `&&` never completes when the left is false: a lookup hangs | `adopt`, `_dropIfLost` | the browser tests as WebAssembly | the browser tests, run with `-c dart2wasm` |
+| E11 | A rebuild cut short is forgotten: the rest of the files never get records | `IdbFileMetadataStore._rebuild` (cursor and done in `rebuilds`) | the owner's question | "a kill during a rebuild leaves what it had done, and the next run goes on from there" |
+| E12 | The walk misjudges what the cache changed after its listing: a delete ahead of it comes back as a record with no file; a record whose bytes landed late is dropped | `_noteChanged`, `_leftAlone`, the walk's `leftAlone` | reading the walk against the owner's questions | the tests of "what the cache changes while a rebuild walks" |
+| E13 | A write committed before the mark, whose bytes land after the listing, is dropped | `_markNeeded` (owed notes become change notes) | the same | "a write whose file lands after the listing keeps its record, whatever the clock says" |
+| E14 | A mark between the listing and the start of the run: the run takes the new generation with a listing from before it | `ComposedBackend._listing` (listed when listened to), the generation checked by each page | a test | "a listing is taken after the rebuild it is for is taken, so a mark that comes between is never missed" |
+| E15 | Two tabs or processes each run the walk | the lease: `_heldElsewhere`, the claim, the owner checked by each page, `_releaseLease` | the owner's question | the tests of "one runner at a time, across connections" |
+| E16 | A relaunch after a crash in the middle of a rebuild waits 30 s for the dead process's lease | `takeOver`, passed by `ComposedBackend` when one process owns the stores | the kill test | "an open where one process owns the stores takes up a rebuild whose runner was killed, without waiting for its lease" |
+| E17 | A delete with no record leaves a file at the key: one put there from outside (a read still returns it), or one whose record a rebuild has not brought back (the walk brings it back) | `removeLogged`, `removePrefixLogged` (a note even with no record) | a scenario seed, and the scenario tests' model | "a delete of a key with a file put there from outside, and no record, removes the file"; "a delete of a key whose record is not back yet deletes its file too" |
+| E18 | During a rebuild, an object whose record is not back yet is missing to lookups, copies and metadata changes | `ComposedBackend.head` (adopts), `_bringBack`, `copy` | the scenario tests' model | "an object looked up before the rebuild reaches it is found, and its record made there and then"; "while a lost database is rebuilt, a delete of an object whose record is not back yet stays deleted" |
+| E19 | A record dropped by a read (its file gone) is made again from a listing that still shows the file | `commit`, `remove`, `removePrefix` note changes while pending | a mutation no test caught | "a record dropped because its file was gone is not made again from a listing that still shows the file" |
+| E20 | A lookup adopts a file the cache just deleted | `adopt` (refuses a noted key, and a partition that is done) | design | "adopt leaves a key the cache changed while the rebuild was pending"; "adopt does nothing once the rebuild is done" |
+| E21 | A browser ends a transaction that waits for a file read | the snapshot read before the transaction, in the walk and in `adopt` | the browser tests | the browser tests of the rebuild |
+| E22 | A new, empty database's snapshot replaces the good one before the rebuild reads it | `OpenedMetadata` (`holdWhile`) | design | "the new database does not replace the snapshot before its records are back" |
+| E23 | A listing out of key order is walked wrongly, and the cursor means nothing | the walk's `nextFile` (refused with an error) | design | "a listing that is not in the order of the keys is refused" |
+| E24 | A total that damage made wrong stays wrong | the count compared at the end of a rebuild, `recountTotals` | design | "a total that is wrong is put right when the rebuild ends" |
+| E25 | A crash in the middle of a commit gets a healthy database set aside: its journal cannot be rolled back read only | `inspectSqliteFile` (`_rollBack` first) | the kill test, now and then | "a kill in the middle of a transaction is rolled back at the next open, and the database is kept" |
+| E26 | `idb_sqflite` empties a file at a newer internal version | `GuardedDatabaseFactory` | the spike, on a real file | "is refused by the guarded factory, and every row is still there" |
+| E27 | `idb_sqflite` drops the tables of a file with bad bookkeeping | `inspectSqliteFile` | the spike, on a real file | "loses its rows when idb_sqflite opens it, which is why it is looked at first" |
+| E28 | A change of package or layout damages the only copy | the copy before an upgrade, in `openSqliteMetadataStore` | design (D24) | "copies the file aside before it is opened, with its records" |
+| E29 | A journal left beside the path is rolled back into the new database | the set-aside moves the journal with the file | design; defence in depth since E25 | the outcome only: "a file set aside leaves no journal beside the new database" |
+| E30 | Files the OS cleared while the application was closed go unnoticed in short sessions | the looks at the open | the owner's question | "files the OS removed while the application was closed are noticed at the next open" |
+| E31 | Files removed here and there go unnoticed: sixteen of the oldest almost never see them | `ComposedBackend._checkInTurn`, `nextToCheck` | the owner's question | "files removed from outside here and there are found in turn, and dropped without a rebuild" |
+| E32 | A look for lost files reads a stale record, and a write of the key commits before the look drops it: the new record is dropped, the write's rename finds no record and deletes its bytes, and an acknowledged write is lost | `_dropIfLost` drops only an unchanged record (`removeIfUnchanged`, one transaction) | a scenario seed under load | "a look for lost files does not drop the record of a write committed meanwhile" |

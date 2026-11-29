@@ -9,7 +9,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
 import 'package:test/test.dart';
 
-import 'support/in_step.dart';
+import 'support/in_sync.dart';
 import 'support/kill_ops_child.dart' show content;
 
 /// What the database does when the process is killed (SIGKILL: nothing runs, nothing
@@ -109,7 +109,7 @@ void main() {
   );
 
   test(
-    'kills in the middle of writes, overwrites and deletes of files: every open finds the files and the records in step',
+    'kills in the middle of writes, overwrites and deletes of files: every open finds the files and the records in sync',
     () async {
       // Six lives of one cache, each killed at a different moment.
       var leftToFinish = 0;
@@ -174,7 +174,7 @@ void main() {
         expect(lines.where((l) => l.startsWith('a ')), isNotEmpty);
         expect(settledKeys, greaterThan(0));
         await backend.dispose();
-        await expectInStep(data, opened.store);
+        await expectInSync(data, opened.store);
         await opened.store.close();
       }
       expect(

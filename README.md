@@ -18,11 +18,11 @@ and its total.
 | | |
 |---|---|
 | `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`, and the **journal** of the file operations the records imply. `records` (key `[partition, key]`) with four indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size`; `totals`, one row per partition, changed in the transaction of the record; and `operations`, the notes of file operations that are owed, nearly always empty. |
-| `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**. Bytes are staged in a `DataStore`, one transaction writes the record and a note, and the file is brought into line with the record. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing the partition. |
+| `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**. Bytes are staged in a `DataStore`, one transaction writes the record and a note, and the file is made to match the record. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing the partition. |
 | `openSqliteMetadataStore` (`cellar_idb_sqlite.dart`) | opens the SQLite file **and always returns a usable store**, protecting what is in it (below). |
 | `MetadataSnapshotter` | an hourly, atomic, gzipped copy of every record, from which a rebuild restores what the bytes do not say. |
 
-## How a file and its record stay in step
+## How a file and its record stay in sync
 
 **The full design, with diagrams, measurements and the questions a reviewer asks, is in
 [docs/DESIGN.md](docs/DESIGN.md).** In short:
@@ -37,7 +37,7 @@ is transactional, is also the **journal** of what the files owe it:
 1. New bytes are **staged** (`DataStore.stage`): in the store, at no key, in no listing.
 2. **One transaction** writes the record, the partition's total and a note that the key's file
    is owed. A delete removes the record and writes the same note.
-3. The file is brought into line with the record **as it is now** (the staged bytes are renamed
+3. The file is made to match the record **as it is now** (the staged bytes are renamed
    over the key, or the file is deleted), and the note is cleared.
 
 A process killed after step 2 leaves the note, and `ComposedBackend.open` finishes it before the
@@ -76,7 +76,7 @@ first open after a change of format (`.before-upgrade`, kept until three later l
 seven days have passed); a consistency check follows every open; and a rebuild recreates the
 records from the data store's listing and the latest snapshot. A kill (SIGKILL) in the middle
 of a commit, of a rebuild, or of file operations (six kills of a process doing concurrent
-writes, overwrites and deletes) leaves the database whole and the files in step with it.
+writes, overwrites and deletes) leaves the database whole and the files in sync with it.
 
 ## Pins
 

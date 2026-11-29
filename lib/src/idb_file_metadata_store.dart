@@ -189,6 +189,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   }
 
   /// The number of records in [partition], from its totals row.
+  @override
   Future<int> count(String partition) async {
     final txn = _database.transaction(totalsStore, idbModeReadOnly);
     final row = await txn.objectStore(totalsStore).getObject(partition);
@@ -292,7 +293,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
           info.size - (previous == null ? 0 : _asMap(previous)['size'] as int),
       count: previous == null ? 1 : 0,
     );
-    // A record written by hand is a change a pending rebuild must leave alone too.
+    // A record written by hand is a change a pending rebuild must leave alone too
+    // (edge case E19, docs/DESIGN.md section 12).
     await _noteChangedIfPending(txn, partition, key: info.key);
     await txn.completed;
   }
@@ -310,6 +312,9 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         bytes: -(_asMap(previous)['size'] as int),
         count: -1,
       );
+      // Edge case E19 (docs/DESIGN.md, section 12; found by a mutation that no test
+      // caught, now guarded by "a record dropped because its file was gone is not made
+      // again from a listing that still shows the file").
       // A record dropped because its file was gone: a pending rebuild whose listing
       // still shows the file must not make the record again.
       await _noteChangedIfPending(txn, partition, key: key);
@@ -411,6 +416,12 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         count: -1,
       );
     }
+    // Edge case E17 (docs/DESIGN.md, section 12). Found twice: by the scenario tests'
+    // model (a delete of an object whose record a rebuild had not brought back yet was
+    // undone by the walk) and by a scenario seed (a delete of a key holding a file put
+    // there from outside left the file, and a read still returned it). Guarded by "a
+    // delete of a key whose record is not back yet deletes its file too" and "a delete
+    // of a key with a file put there from outside, and no record, removes the file".
     // With no record the note is written all the same: a file may be at the key
     // with no record (put there from outside, or one whose record a rebuild has not
     // brought back yet), and after a delete nothing is at the key.
@@ -433,7 +444,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       }
       await _addToTotals(txn, partition, bytes: -bytes, count: -gone.length);
     }
-    // As for one key: files with no record may be under the prefix.
+    // As for one key (edge case E17): files with no record may be under the prefix.
     final id = await _note(txn, partition, prefix: prefix);
     await txn.completed;
     return id;
@@ -476,9 +487,16 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// Notes, inside [txn], that the cache changed [key] of [partition], or everything
   /// under [prefix], while the partition's rebuild is pending ([row] is its row, or
   /// null for none). The rebuild leaves such a key alone: its listing of the files may
-  /// be from before the change, and the journal keeps the key's file and record in step
+  /// be from before the change, and the journal keeps the key's file and record in sync
   /// by itself. A key is noted once, however often it changes; a prefix (a sign-out, a
   /// cleared folder: rare) goes in the partition's row.
+  ///
+  /// Edge case E12 (docs/DESIGN.md, section 12). Without the notes, the walk misjudged
+  /// what the cache changed after its listing: a delete ahead of the walk (an eviction
+  /// does this) came back as a record with no file, and a record whose bytes landed
+  /// after the listing was dropped unless it fell inside a one-minute grace on the
+  /// clock. Found by reading the walk against the owner's questions about races;
+  /// guarded by the tests of "what the cache changes while a rebuild walks".
   Future<void> _noteChanged(
     Transaction txn,
     String partition,
@@ -519,6 +537,40 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     if (raw == null) return null;
     final record = _asMap(raw);
     return JournalEntry(_toInfo(record), record['staged'] as String?);
+  }
+
+  @override
+  Future<bool> removeIfUnchanged(
+    String partition,
+    String key,
+    JournalEntry seen,
+  ) async {
+    final txn = _database.transaction(_journalStores, idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    final raw = await records.getObject([partition, key]);
+    var removed = false;
+    if (raw != null) {
+      final record = _asMap(raw);
+      final same =
+          record['staged'] == seen.staged &&
+          record['size'] == seen.info.size &&
+          record['lastModified'] ==
+              seen.info.lastModified.toUtc().microsecondsSinceEpoch;
+      if (same) {
+        await records.delete([partition, key]);
+        await _addToTotals(
+          txn,
+          partition,
+          bytes: -(record['size']! as int),
+          count: -1,
+        );
+        // As for any record changed by hand (edge case E19).
+        await _noteChangedIfPending(txn, partition, key: key);
+        removed = true;
+      }
+    }
+    await txn.completed;
+    return removed;
   }
 
   @override
@@ -798,6 +850,11 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// Whether another runner holds the rebuild of [row], and has written a page
   /// recently. A lease that ends further ahead than a lease is long was written by a
   /// clock that has since been put back, and is taken for one that has run out.
+  ///
+  /// Edge case E15 (docs/DESIGN.md, section 12): with no lease, two tabs or processes
+  /// each ran the walk. Not wrong (each page decides in its own transaction), but twice
+  /// the work and two cursors overwriting each other. Raised by the owner; guarded by
+  /// the tests of "one runner at a time, across connections".
   bool _heldElsewhere(Map<String, Object?>? row) {
     final owner = row?['owner'];
     final until = row?['leaseUntil'];
@@ -858,6 +915,12 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
 
   /// Marks the rebuild of [partition] needed inside [txn]: a new generation, from the
   /// beginning, with nothing noted as changed but the keys of the notes still [owed].
+  ///
+  /// Edge case E13 (docs/DESIGN.md, section 12): a write committed before the mark whose
+  /// bytes land after the listing has its note cleared before the walk gets there, and
+  /// nothing else would say its record is good. Guarded by "a write whose file lands
+  /// after the listing keeps its record, whatever the clock says". The generation is
+  /// edge case E14: a run that began before this mark stops at its next page.
   Future<void> _markNeeded(
     Transaction txn,
     String partition,
@@ -956,20 +1019,70 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   }
 
   @override
+  Future<List<ObjectInfo>> nextToCheck(String partition, int limit) async {
+    final txn = _database.transaction([
+      recordsStore,
+      rebuildsStore,
+    ], idbModeReadWrite);
+    final rebuilds = txn.objectStore(rebuildsStore);
+    final raw = await rebuilds.getObject(partition);
+    final row = raw == null ? null : _asMap(raw);
+    if (row == null || row['done'] != true) {
+      await txn.completed;
+      return const [];
+    }
+    final records = txn.objectStore(recordsStore);
+    // Edge case E31 (docs/DESIGN.md, section 12).
+    // Where the last look stopped: kept in the partition's row, which a new rebuild
+    // writes afresh, so a rebuild (which looks at every record) starts it again.
+    final after = row['checkedUpTo'] as String?;
+    final rows = [
+      ...await records.getAll(
+        KeyRange.bound(
+          [partition, after ?? ''],
+          [partition, '\uffff'],
+          after != null,
+        ),
+        limit,
+      ),
+    ];
+    if (rows.length < limit && after != null) {
+      // Round again, from the first.
+      rows.addAll(
+        await records.getAll(
+          KeyRange.bound([partition, ''], [partition, after]),
+          limit - rows.length,
+        ),
+      );
+    }
+    await rebuilds.put({
+      ...row,
+      'checkedUpTo': rows.isEmpty ? null : _asMap(rows.last)['key'],
+    });
+    await txn.completed;
+    return [for (final record in rows) _toInfo(_asMap(record))];
+  }
+
+  @override
   Future<bool> adopt(String partition, DataEntry file) async {
     // A file read, so before the transaction: a browser ends one that waits for
-    // anything but its own requests.
+    // anything but its own requests. Edge case E21 (docs/DESIGN.md, section 12): found
+    // by the browser tests.
     final snapshot = await _snapshotOnce();
     final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     var adopted = false;
     // Each await is a statement of its own: an await inside the right-hand side of
     // `&&` never completed when this was compiled to WebAssembly (dart2wasm, Dart
-    // 3.14) and the left-hand side was false.
+    // 3.14) and the left-hand side was false. Edge case E10 (docs/DESIGN.md, section
+    // 12): found by running the browser tests as WebAssembly, where a lookup hung.
     final raw = await txn.objectStore(rebuildsStore).getObject(partition);
     final row = raw == null ? null : _asMap(raw);
     // Once the rebuild is done nothing is noted as changed, so nothing would tell an
     // orphan from a file the cache just deleted: the rebuild has dealt with it anyway.
+    // And a key the cache changed is left alone, as the walk leaves it (edge case E20,
+    // guarded by "adopt leaves a key the cache changed while the rebuild was pending"
+    // and "adopt does nothing once the rebuild is done").
     if (row?['done'] != true) {
       final existing = await records.getObject([partition, file.key]);
       final noted = await txn.objectStore(changedStore).getObject([
@@ -997,15 +1110,15 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   }
 
   /// **Only for a database that was lost or replaced, or whose files were removed from
-  /// outside** (the journal keeps a healthy one in step by itself, see
+  /// outside** (the journal keeps a healthy one in sync by itself, see
   /// [JournaledMetadataStore]). It walks the files and the records of [partition]
   /// together, **once, in the order of the keys**, so [dataListing] must be in that
   /// order. It changes only what differs: a file with no record gets one, a record with
   /// no file is removed, and a record whose size is not its file's takes the file's. A
-  /// partition that is in line costs a read of its records and nothing written.
+  /// partition that is in sync costs a read of its records and nothing written.
   ///
   /// - **Only a partition whose rebuild is pending is walked**: one whose database is
-  ///   new (no row), or that [markRebuildNeeded] marked. One that is in line is left as
+  ///   new (no row), or that [markRebuildNeeded] marked. One that is in sync is left as
   ///   it is, and the report of its last rebuild returned.
   /// - **The listing must be from after the partition was marked**, never before (see
   ///   [markRebuildNeeded]). [dataListing] is listened to only once this run has taken
@@ -1015,7 +1128,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   ///   partition in between.
   /// - **It leaves alone every key the cache changed while the rebuild was pending,**
   ///   and every key with a file operation owed. The journal keeps such a key's file and
-  ///   record in step, and the listing may be from before the change. So no decision
+  ///   record in sync, and the listing may be from before the change. So no decision
   ///   depends on a clock or on how long a write takes: a key the rebuild changes is
   ///   one nothing but the outside world has touched since the listing could have
   ///   missed it.
@@ -1097,6 +1210,12 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     // Not taken: the listing is never listened to, so a lazy one never lists.
     if (!take) return state.soFar;
     final generation = (start['generation'] as int?) ?? 0;
+    // Edge case E11 (docs/DESIGN.md, section 12): where the rebuild got to is in the
+    // database, written with each page, and a run takes up after it. Without it, a
+    // rebuild cut short by a close was forgotten: the next open saw a database that was
+    // no longer new and left the rest of the files without records. Found when the
+    // owner asked what an interruption does; guarded by "a kill during a rebuild leaves
+    // what it had done, and the next run goes on from there".
     final cursor = state.cursor;
     var kept = state.soFar.kept;
     var added = state.soFar.added;
@@ -1116,6 +1235,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       Future<DataEntry?> nextFile() async {
         while (await files.moveNext()) {
           final file = files.current;
+          // Refused, not mishandled: the walk and the cursor depend on the order
+          // (edge case E23).
           if (previous != null && file.key.compareTo(previous!) <= 0) {
             throw ArgumentError(
               'the listing is not in the order of the keys: "${file.key}" '
@@ -1136,6 +1257,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       /// Does the steps of a page in one transaction, with how far that is. Returns
       /// false, having changed nothing, when this runner no longer holds the rebuild.
       Future<bool> commitPage(String upTo, {bool done = false}) async {
+        // The snapshot is read before the transaction opens: a browser ends one that
+        // waits for anything but its own requests (edge case E21).
         if (!snapshotRead && page.any((step) => step.record == null)) {
           snapshotRead = true;
           snapshot = await _snapshotOnce();
@@ -1147,7 +1270,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         if (row?['owner'] != _runner ||
             ((row?['generation'] as int?) ?? 0) != generation) {
           // Marked needed again since this run began, or taken over: this run's
-          // listing and cursor are no longer the rebuild's.
+          // listing and cursor are no longer the rebuild's (edge cases E14, E15).
           await txn.completed;
           return false;
         }
@@ -1178,14 +1301,17 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         for (final step in page) {
           final file = step.file;
           final key = step.key;
+          // The core of edge case E12 (docs/DESIGN.md, section 12).
           if (leftAlone(key)) {
-            // The journal keeps it in step, and the listing may be older than it.
+            // The journal keeps it in sync, and the listing may be older than it.
             if (step.record != null) kept++;
             continue;
           }
           // Nothing but the outside world has changed the key since the listing, so what
           // the listing says of its file is still true. A file and a record that agree
-          // need nothing, and no read: the common case of a partition in line.
+          // need nothing, and no read: the common case of a partition in sync. (Not an
+          // edge case but a cost: reading each again made a pass over 50,000 records
+          // 1.66 s where it is 0.22 s, measured by tool/bench_rebuild_cost.dart.)
           if (file != null && step.record?['size'] == file.size) {
             kept++;
             continue;
@@ -1299,7 +1425,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       await files.cancel();
     }
     // A total changes with its record, so one that is wrong is damage; this is the
-    // moment to find it, when every record has just been looked at.
+    // moment to find it, when every record has just been looked at (edge case E24;
+    // guarded by "a total that is wrong is put right when the rebuild ends").
     final txn = _database.transaction([
       recordsStore,
       totalsStore,

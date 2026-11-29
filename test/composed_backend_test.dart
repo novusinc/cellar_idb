@@ -8,9 +8,10 @@ import 'package:cellar_idb/cellar_idb.dart';
 import 'package:idb_shim/idb_shim.dart';
 import 'package:test/test.dart';
 
+import 'support/dying_metadata_store.dart';
 import 'support/engines.dart';
 import 'support/engines_io.dart';
-import 'support/in_step.dart';
+import 'support/in_sync.dart';
 
 Uint8List bytes(int n, [int seed = 0]) =>
     Uint8List.fromList(List.generate(n, (i) => (i + seed) & 0xff));
@@ -36,6 +37,16 @@ class CountingData extends FileDataStore {
 
   /// Run once, after the next listing is taken and before it is handed back.
   Future<void> Function()? afterNextList;
+
+  /// Asked before each look at whether a file exists: an answer of its own, or null
+  /// for the real one.
+  Future<bool?> Function(String key)? onExists;
+
+  @override
+  Future<bool> exists(String key) async {
+    final answer = await onExists?.call(key);
+    return answer ?? super.exists(key);
+  }
 
   @override
   Future<List<DataEntry>> list(String prefix) async {
@@ -110,7 +121,7 @@ void main() {
           expect(info.metadata, {'k': 'v'});
           expect(info.lastModified, (await data.stat('a/b'))!.modified);
           await backend.dispose();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
 
@@ -141,7 +152,7 @@ void main() {
           expect(await backend.read('k'), bytes(10));
           expect((await backend.head('k'))!.size, 10);
           await backend.dispose();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
 
@@ -191,7 +202,7 @@ void main() {
         expect(await data.exists('k'), isFalse);
         await backend.delete('k');
         await backend.dispose();
-        await expectInStep(data, metadata);
+        await expectInSync(data, metadata);
       });
 
       test(
@@ -209,14 +220,14 @@ void main() {
           await backend.deletePrefix('a');
           expect((await backend.list('')).map((i) => i.key), ['b/1']);
           await backend.dispose();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
     });
 
     group('operations at once', () {
       test(
-        'a prefix delete and a write under it, in either order, end in step',
+        'a prefix delete and a write under it, in either order, end in sync',
         () async {
           for (var round = 0; round < 10; round++) {
             await backend.write('a/old', bytes(5));
@@ -274,7 +285,7 @@ void main() {
             expect(await backend.read(info.key), content(v), reason: info.key);
           }
           await backend.dispose();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
 
@@ -384,6 +395,66 @@ void main() {
       );
     });
 
+    group('a timed pass while a write is in flight', () {
+      test(
+        'leaves alone bytes that are staged and waiting for their commit, however old',
+        () async {
+          // Edge case E7: the commit is slow to come (more than the minute of grace
+          // after the bytes were staged), and a timed pass runs meanwhile.
+          await backend.dispose();
+          final slow = DyingMetadataStore(metadata);
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: slow,
+            now: () => clock,
+          );
+          slow.holdCommit = Completer<void>();
+          final write = backend.write('k', bytes(10));
+          while ((await data.listStaged()).isEmpty) {
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          clock = clock.add(const Duration(minutes: 5));
+          await backend.reconcile('');
+          slow.holdCommit!.complete();
+          await write;
+          expect(await backend.read('k'), bytes(10));
+          await backend.flush();
+          await expectInSync(data, metadata);
+        },
+      );
+    });
+
+    group('files changed from outside the cache, while the cache is used', () {
+      test(
+        'a look for lost files does not drop the record of a write committed meanwhile',
+        () async {
+          // Edge case E32. The record is stale (its file was removed from outside), a
+          // look judges it lost, and in that moment the application writes the key.
+          await backend.write('k', bytes(10, 1));
+          await data.delete('k');
+          Future<void>? write;
+          var looks = 0;
+          data.onExists = (key) async {
+            // The second look is the one inside the queue, after the record was read.
+            if (key != 'k' || ++looks != 2) return null;
+            write = backend.write('k', bytes(20, 2));
+            while ((await metadata.entry('files', 'k'))?.info.size != 20) {
+              await Future<void>.delayed(const Duration(milliseconds: 1));
+            }
+            return false;
+          };
+          clock = clock.add(const Duration(hours: 1));
+          await backend.reconcile('');
+          await write;
+          data.onExists = null;
+          expect(await backend.read('k'), bytes(20, 2));
+          await backend.flush();
+          await expectInSync(data, metadata);
+        },
+      );
+    });
+
     group('files changed from outside the cache', () {
       test('a read that finds no file drops the record, and says so', () async {
         await backend.write('a', bytes(10));
@@ -394,7 +465,7 @@ void main() {
         expect(lost, ['a']);
         expect(await metadata.totalBytes(partition: 'files'), 10);
         await backend.dispose();
-        await expectInStep(data, metadata);
+        await expectInSync(data, metadata);
       });
 
       test('a stream read that finds no file does the same', () async {
@@ -449,6 +520,58 @@ void main() {
         },
       );
 
+      test(
+        'files removed from outside here and there are found in turn, and dropped without a rebuild',
+        () async {
+          for (var i = 0; i < 600; i++) {
+            await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+          }
+          // None of the oldest: no sample of those would see them.
+          for (final key in ['k100', 'k350', 'k590']) {
+            await data.delete(key);
+          }
+          for (var pass = 0; pass < 3; pass++) {
+            await backend.reconcile('');
+          }
+          expect(lost..sort(), ['k100', 'k350', 'k590']);
+          expect(data.lists, 0, reason: 'no rebuild');
+          expect(await backend.list(''), hasLength(597));
+          expect(await metadata.totalBytes(partition: 'files'), 5970);
+        },
+      );
+
+      test('files found gone in bulk, in turn, start a rebuild', () async {
+        for (var i = 0; i < 300; i++) {
+          await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+        }
+        // A third of them, none of the oldest.
+        for (var i = 20; i < 300; i += 3) {
+          await data.delete('k${i.toString().padLeft(3, '0')}');
+        }
+        await backend.reconcile('');
+        expect(await backend.rebuilt, isNotNull);
+        expect(await backend.list(''), hasLength(300 - 94));
+        await expectInSync(data, metadata);
+      });
+
+      test('the open looks in turn too, in the background', () async {
+        for (var i = 0; i < 40; i++) {
+          await backend.write('k${i.toString().padLeft(2, '0')}', bytes(10));
+        }
+        await backend.dispose();
+        await data.delete('k30');
+        backend = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          now: () => clock,
+          onLost: lost.add,
+        );
+        await backend.checked;
+        expect(lost, ['k30']);
+        expect(data.lists, 0, reason: 'no rebuild');
+      });
+
       test('an open of a healthy partition lists nothing', () async {
         for (var i = 0; i < 40; i++) {
           await backend.write('k$i', bytes(10));
@@ -501,7 +624,7 @@ void main() {
           expect(await backend.read('copy'), bytes(10));
           expect((await backend.head('k296'))!.metadata['a'], 'b');
           await backend.flush();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
 
@@ -574,7 +697,7 @@ void main() {
           await backend.rebuilt;
           expect(await metadata.get('files', 'k7'), isNull);
           await backend.flush();
-          await expectInStep(data, metadata);
+          await expectInSync(data, metadata);
         },
       );
 
@@ -720,7 +843,7 @@ void main() {
           expect(await fresh.count('files'), 300);
           expect((await fresh.rebuildState('files')).done, isTrue);
           await next.dispose();
-          await expectInStep(data, fresh);
+          await expectInSync(data, fresh);
         },
       );
 
@@ -785,7 +908,7 @@ void main() {
           expect(report, const RebuildReport(added: 1200));
           expect(await fresh.count('files'), 1200);
           await second.dispose();
-          await expectInStep(data, fresh);
+          await expectInSync(data, fresh);
         },
       );
 
