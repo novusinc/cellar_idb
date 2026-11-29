@@ -122,6 +122,7 @@ void main() {
       'killed in the middle of an overwrite: the record and the bytes are the new ones',
       () async {
         await dying.write('k', bytes(10, 1));
+        await dying.flush();
         faulty.dieOnPromote = true;
         await expectLater(
           dying.write('k', bytes(20, 2)),
@@ -144,6 +145,7 @@ void main() {
       'killed after a record is removed, before its file is: the file is removed',
       () async {
         await dying.write('k', bytes(10));
+        await dying.flush();
         faulty.dieOnDelete = true;
         await expectLater(dying.delete('k'), throwsA(isA<Killed>()));
 
@@ -164,6 +166,7 @@ void main() {
         await dying.write('a/1', bytes(1));
         await dying.write('a/2', bytes(2));
         await dying.write('b/1', bytes(4));
+        await dying.flush();
         faulty.dieOnDeletePrefix = true;
         await expectLater(dying.deletePrefix('a/'), throwsA(isA<Killed>()));
 

@@ -549,6 +549,17 @@ class ComposedBackend
     });
   }
 
+  /// Clears the notes of the operations that have finished, now and not in a moment:
+  /// for when the application is about to pause or close. A note that is not cleared
+  /// costs nothing but a repeat of its operation at the next open.
+  Future<void> flush() async {
+    checkNotDisposed();
+    _clearTimer?.cancel();
+    _clearTimer = null;
+    await _queue;
+    await _clearSettled();
+  }
+
   /// Stops this backend: it waits for the file operations in hand and clears their
   /// notes. The stores are not closed.
   @override

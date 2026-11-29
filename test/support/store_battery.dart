@@ -809,7 +809,7 @@ void runStoreBattery(Engine engine) {
       test(
         'more files than a page are all given records, and the totals follow',
         () async {
-          final n = IdbFileMetadataStore.rebuildPageSize * 2 + 37;
+          final n = 1037;
           now = at(3600);
           final report = await store.rebuild(
             'files',
@@ -825,7 +825,7 @@ void runStoreBattery(Engine engine) {
       test(
         'more records than a page whose files are gone are all dropped',
         () async {
-          final n = IdbFileMetadataStore.rebuildPageSize * 2 + 37;
+          final n = 1037;
           now = at(3600);
           await store.rebuild(
             'files',
@@ -843,7 +843,7 @@ void runStoreBattery(Engine engine) {
       );
 
       test('the store answers while a rebuild runs', () async {
-        final n = IdbFileMetadataStore.rebuildPageSize * 4;
+        final n = 2000;
         now = at(3600);
         var answered = 0;
         final rebuild = store.rebuild(
