@@ -24,11 +24,15 @@ and its total.
 
 ## How a file and its record stay in step
 
-A file write and a database commit cannot be one atomic step. Comparing a listing of the files
-with the records afterwards (a "rebuild") cannot fix that: the listing is older than the
-comparison, so a write or a delete that lands between them is misjudged, and at 500,000 entries
-it takes two minutes during which the cache cannot be used. So the database, which is
-transactional, is also the **journal** of what the files owe it:
+**The full design, with diagrams, measurements and the questions a reviewer asks, is in
+[docs/DESIGN.md](docs/DESIGN.md).** In short:
+
+![A write stages its bytes, commits a record and a note in one transaction, then renames the bytes into place; a kill at any point is finished by the next open](docs/images/a-write-and-a-kill.svg)
+
+A file write and a database commit cannot be one atomic step, and comparing a listing of the
+files with the records afterwards cannot be exact (the listing is older than the comparison)
+and, measured, blocked the cache for two minutes at 500,000 entries. So the database, which
+is transactional, is also the **journal** of what the files owe it:
 
 1. New bytes are **staged** (`DataStore.stage`): in the store, at no key, in no listing.
 2. **One transaction** writes the record, the partition's total and a note that the key's file
@@ -38,23 +42,19 @@ transactional, is also the **journal** of what the files owe it:
 
 A process killed after step 2 leaves the note, and `ComposedBackend.open` finishes it before the
 backend is used; one killed before step 2 leaves staged bytes that no record names, which `open`
-discards. So once `open` has returned, every record has its file and every file has its record,
-whatever killed the last process, and nothing lists the partition to find out. A note names a
-place and not an action ("make the file at this key match its record"), so doing one twice, or
-late, after later changes, undoes nothing. Operations of one backend run one at a time, in the
-order asked for, and a read of a key waits for the operation owed for it.
+discards. Once `open` has returned, every record has its file and every file has its record,
+and nothing lists the partition to find out. A note names a place and not an action, so doing
+one twice, or late, undoes nothing.
 
-Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms for a write and a record
-without the journal; a read 0.16 ms; an open with nothing owed 2.5 ms, with 100 operations owed
-38 ms (the work is what was interrupted, not the size of the cache).
+**A rebuild** (recreating records from a listing of the files and the latest snapshot) is only
+for a database that was lost. It runs in the background, in pages a lookup waits about a
+hundredth of a second for, writes down how far it got so that an application closed in the
+middle goes on from there, and a lookup that arrives before it reaches a key finds the file
+and makes its record at once.
 
-What the journal cannot know about is the world outside the cache: a file the OS removed, and a
-database that was lost. A read that finds no file drops the record (`onLost`); the timed pass
-(`reconcile`) looks at the oldest sixteen records and, if one is gone, rebuilds; and **`rebuild`**,
-which recreates records from a listing of the files and the latest snapshot, is for a new or
-replaced database only. It works in pages, each its own transaction, so the cache stays usable
-while it runs: a lookup made during a rebuild of 100,000 entries waits 0.1 s, where it waited 21 s
-in one transaction.
+Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms without the journal; a
+read 0.16 ms; an open with nothing owed 2.5 ms; a rebuild of 100,000 files 28 s in the
+background, during which a lookup waits 13 ms.
 
 ## Why the protections
 

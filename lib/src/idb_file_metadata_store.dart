@@ -808,17 +808,19 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     ], idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
     var adopted = false;
-    if (await records.getObject([partition, file.key]) == null &&
-        !_owes(
-          await txn.objectStore(operationsStore).getAll(),
-          partition,
-          file.key,
-        )) {
-      await records.put(
-        _adopted(partition, file, snapshot)..remove('restored'),
-      );
-      await _addToTotals(txn, partition, bytes: file.size, count: 1);
-      adopted = true;
+    // Each await is a statement of its own: an await inside the right-hand side of
+    // `&&` never completed when this was compiled to WebAssembly (dart2wasm, Dart
+    // 3.14) and the left-hand side was false.
+    final existing = await records.getObject([partition, file.key]);
+    if (existing == null) {
+      final owed = await txn.objectStore(operationsStore).getAll();
+      if (!_owes(owed, partition, file.key)) {
+        await records.put(
+          _adopted(partition, file, snapshot)..remove('restored'),
+        );
+        await _addToTotals(txn, partition, bytes: file.size, count: 1);
+        adopted = true;
+      }
     }
     await txn.completed;
     return adopted;

@@ -532,10 +532,14 @@ class ComposedBackend
         if (entry == null) return false;
         if (await _data.exists(key)) return false;
         final staged = entry.staged;
-        if (staged != null && await _data.isStaged(staged)) {
-          // Its bytes are still staged: put them where they belong instead.
-          await _data.promote(staged, key);
-          return false;
+        if (staged != null) {
+          // Its bytes may still be staged: put them where they belong instead.
+          // (A statement of its own, not `staged != null && await …`: see `adopt`.)
+          final waiting = await _data.isStaged(staged);
+          if (waiting) {
+            await _data.promote(staged, key);
+            return false;
+          }
         }
         await _metadata.remove(partition, key);
         return true;
@@ -756,9 +760,8 @@ class ComposedBackend
     }
     if (lost) await _metadata.markRebuildNeeded(partition);
     // Taken up here too when an earlier run was cut short or failed.
-    if (lost || !(await _metadata.rebuildState(partition)).done) {
-      _startRebuild();
-    }
+    final state = await _metadata.rebuildState(partition);
+    if (!state.done) _startRebuild();
   }
 
   @override
