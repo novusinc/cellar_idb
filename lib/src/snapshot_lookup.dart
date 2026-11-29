@@ -1,4 +1,4 @@
-/// What a snapshot holds about one object, which a rebuild may take for an object whose
+/// What a snapshot holds about one object, which a repair may take for an object whose
 /// record was lost: everything about it that is not in its bytes.
 class SnapshotRecord {
   /// A record of [partition]'s [key], [size] bytes long when it was taken.
@@ -18,7 +18,7 @@ class SnapshotRecord {
   /// The object's key.
   final String key;
 
-  /// Its size when the snapshot was taken; a rebuild takes the rest only for a file of
+  /// Its size when the snapshot was taken; a repair takes the rest only for a file of
   /// the same size, which is the same object.
   final int size;
 
@@ -35,7 +35,7 @@ class SnapshotRecord {
   final int accessCount;
 }
 
-/// A snapshot, as far as a rebuild needs to look things up in it.
+/// A snapshot, as far as a repair needs to look things up in it.
 abstract interface class SnapshotLookup {
   /// The record of [key] in [partition] when the snapshot was taken, or null.
   SnapshotRecord? recordOf(String partition, String key);

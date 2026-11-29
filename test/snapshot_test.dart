@@ -61,24 +61,24 @@ void main() {
     return opened;
   }
 
-  /// The backend of the one partition, which rebuilds it if the database is new.
+  /// The backend of the one partition, which repairs it if the database is new.
   Future<ComposedBackend> backendOver(OpenedMetadata opened) async {
     final backend = await ComposedBackend.open(
       partition: 'files',
       data: data,
       metadata: opened.store,
       now: () => clock,
-      rebuildPause: Duration.zero,
+      repairPause: Duration.zero,
     );
     backends.add(backend);
     return backend;
   }
 
-  /// A store in use: its partition's rebuild (of nothing) is done.
+  /// A store in use: its partition's repair (of nothing) is done.
   Future<(OpenedMetadata, ComposedBackend)> inUse() async {
     final opened = await open();
     final backend = await backendOver(opened);
-    await backend.rebuilt;
+    await backend.repaired;
     return (opened, backend);
   }
 
@@ -236,7 +236,7 @@ void main() {
     Future<void> expectRestored(OpenedMetadata opened) async {
       expect(opened.isNew, isTrue);
       final backend = await backendOver(opened);
-      final report = (await backend.rebuilt)!;
+      final report = (await backend.repaired)!;
       expect(report.added, 2);
       expect(report.restored, 2);
       final doc = (await backend.head('doc'))!;
@@ -248,7 +248,7 @@ void main() {
     }
 
     test(
-      'a deleted database is rebuilt from the bytes and the snapshot',
+      'a deleted database is repaired from the bytes and the snapshot',
       () async {
         await useAndClose();
         File(path).deleteSync();
@@ -258,7 +258,7 @@ void main() {
     );
 
     test(
-      'a corrupted database is set aside, and rebuilt the same way',
+      'a corrupted database is set aside, and repaired the same way',
       () async {
         await useAndClose();
         File(path).writeAsBytesSync(List.filled(4096, 0x41));
@@ -272,7 +272,7 @@ void main() {
     );
 
     test(
-      'an object looked up before the rebuild reaches it has what the snapshot kept of it',
+      'an object looked up before the repair reaches it has what the snapshot kept of it',
       () async {
         await useAndClose();
         File(path).deleteSync();
@@ -291,14 +291,14 @@ void main() {
     );
 
     test(
-      'with no snapshot a rebuild still finds every file, without what the bytes do not say',
+      'with no snapshot a repair still finds every file, without what the bytes do not say',
       () async {
         await useAndClose();
         File(path).deleteSync();
         File('$path.snapshot.gz').deleteSync();
         final opened = await open();
         final backend = await backendOver(opened);
-        final report = (await backend.rebuilt)!;
+        final report = (await backend.repaired)!;
         expect(report.added, 2);
         expect(report.restored, 0);
         expect((await backend.head('doc'))!.contentType, isNull);
@@ -313,7 +313,7 @@ void main() {
         File(path).deleteSync();
         final opened = await open();
         final backend = await backendOver(opened);
-        final report = (await backend.rebuilt)!;
+        final report = (await backend.repaired)!;
         expect(report.restored, 1, reason: 'only img is the same');
         expect((await backend.head('doc'))!.contentType, isNull);
       },
@@ -327,13 +327,13 @@ void main() {
         File(path).deleteSync();
         final opened = await open();
 
-        // Nothing is rebuilt yet: no backend has opened.
+        // Nothing is repaired yet: no backend has opened.
         expect(await opened.snapshotter.maybeWrite(), isFalse);
         await expectLater(opened.snapshotter.writeNow(), throwsStateError);
         expect(File('$path.snapshot.gz').readAsBytesSync(), good);
 
-        // A rebuild that is begun and not finished holds it too.
-        await opened.store.rebuild(
+        // A repair that is begun and not finished holds it too.
+        await opened.store.repair(
           'files',
           Stream.fromIterable(
             await data.list('')
@@ -342,14 +342,14 @@ void main() {
           pageSize: 1,
           stop: () => true,
         );
-        expect((await opened.store.rebuildState('files')).done, isFalse);
+        expect((await opened.store.repairState('files')).done, isFalse);
         expect(await opened.snapshotter.maybeWrite(), isFalse);
         expect(File('$path.snapshot.gz').readAsBytesSync(), good);
 
-        // Once the partition is rebuilt, snapshots are written again.
+        // Once the partition is repaired, snapshots are written again.
         final backend = await backendOver(opened);
-        await backend.rebuilt;
-        expect((await opened.store.rebuildState('files')).done, isTrue);
+        await backend.repaired;
+        expect((await opened.store.repairState('files')).done, isTrue);
         await opened.snapshotter.writeNow();
         final snapshot = (await opened.snapshotter.read())!;
         expect(

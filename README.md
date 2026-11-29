@@ -20,7 +20,7 @@ and its total.
 | `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`, and the **journal** of the file operations the records imply. `records` (key `[partition, key]`) with four indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size`; `totals`, one row per partition, changed in the transaction of the record; and `operations`, the notes of file operations that are owed, nearly always empty. |
 | `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**. Bytes are staged in a `DataStore`, one transaction writes the record and a note, and the file is made to match the record. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing the partition. |
 | `openSqliteMetadataStore` (`cellar_idb_sqlite.dart`) | opens the SQLite file **and always returns a usable store**, protecting what is in it (below). |
-| `MetadataSnapshotter` | an hourly, atomic, gzipped copy of every record, from which a rebuild restores what the bytes do not say. |
+| `MetadataSnapshotter` | an hourly, atomic, gzipped copy of every record, from which a repair restores what the bytes do not say. |
 
 ## How a file and its record stay in sync
 
@@ -46,18 +46,18 @@ discards. Once `open` has returned, every record has its file and every file has
 and nothing lists the partition to find out. A note names a place and not an action, so doing
 one twice, or late, undoes nothing.
 
-**A rebuild** compares a partition's files with its records, key by key, and changes only
+**A repair** compares a partition's files with its records, key by key, and changes only
 what differs. It runs only for a database that was lost, failed its check, or whose files
 were removed from outside, never as routine. It runs in the background, in pages a lookup
 waits about a hundredth of a second for; it writes down how far it got so that an
 application closed in the middle goes on from there; one connection runs it at a time, by a
 lease in the database; and a lookup that arrives before it reaches a key finds the file and
 makes its record at once. While it is pending the database notes every key the cache
-changes, and the rebuild leaves those alone, so a listing older than a change is never
+changes, and the repair leaves those alone, so a listing older than a change is never
 trusted and no clock decides anything ([docs/DESIGN.md](docs/DESIGN.md), section 6).
 
 Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms without the journal; a
-read 0.16 ms; an open with nothing owed 2.5 ms; a rebuild of 100,000 files 28 s in the
+read 0.16 ms; an open with nothing owed 2.5 ms; a repair of 100,000 files 28 s in the
 background, during which a lookup waits 13 ms.
 
 ## Why the protections
@@ -73,9 +73,9 @@ So the SQLite file is looked at first, read only, and set aside whole (`.quarant
 the newest kept for 30 days) if `idb_sqflite` would damage it; it is opened through a
 `GuardedDatabaseFactory`, which throws in place of deleting; it is copied aside before the
 first open after a change of format (`.before-upgrade`, kept until three later launches and
-seven days have passed); a consistency check follows every open; and a rebuild recreates the
+seven days have passed); a consistency check follows every open; and a repair recreates the
 records from the data store's listing and the latest snapshot. A kill (SIGKILL) in the middle
-of a commit, of a rebuild, or of file operations (six kills of a process doing concurrent
+of a commit, of a repair, or of file operations (six kills of a process doing concurrent
 writes, overwrites and deletes) leaves the database whole and the files in sync with it.
 
 ## Pins

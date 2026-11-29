@@ -15,12 +15,12 @@ library;
 //   sign-out waits for the callers in hand, as the application's own lock would make it.
 // - **What goes wrong in a session**: a kill of one tab at any point of any operation
 //   (everything it would do after that point is not done); a session too short for
-//   the rebuild to finish; files removed from outside while it runs.
+//   the repair to finish; files removed from outside while it runs.
 // - **What goes wrong between sessions**: the database deleted or corrupted, the
 //   snapshot deleted, files removed by the OS while the application was closed, and
 //   files that appear with no record.
 //
-// The rebuild that a lost database starts runs in the background of the next session,
+// The repair that a lost database starts runs in the background of the next session,
 // with the callers at work and a pause between its pages, so that their changes land
 // ahead of its walk, behind it, and in the middle of its pages.
 //
@@ -34,7 +34,7 @@ library;
 //   its size and every file has a record (for every key that nothing outside touched),
 //   the totals are those of the records, the database passes its check, and a lookup
 //   agrees with a read.
-// - **At the end of every seed**: after a full rebuild, the files and the records are
+// - **At the end of every seed**: after a full repair, the files and the records are
 //   exactly in sync, and every key reads as the model allows.
 //
 //   CELLAR_IDB_SCENARIO_SEEDS=200 dart test test/scenarios_test.dart
@@ -69,7 +69,7 @@ const int sessions = 10;
 String keyOf(String user, int i) => '$user${i.toString().padLeft(4, '0')}';
 
 /// The keys the callers work on: spread through the partition, so that the walk of a
-/// rebuild reaches them at different times.
+/// repair reaches them at different times.
 final List<String> hotKeys = [
   for (final user in users)
     for (var i = 25; i < filesPerUser; i += 50) keyOf(user, i),
@@ -102,7 +102,7 @@ class Model {
   final Map<String, Set<int?>> allowed = {};
 
   /// Keys changed from outside (a file removed or added behind the cache's back): until
-  /// the cache next writes them, deletes them, or rebuilds, its record may disagree
+  /// the cache next writes them, deletes them, or repairs, its record may disagree
   /// with the file.
   final Set<String> outside = {};
 
@@ -275,7 +275,7 @@ Future<void> runSeed(int seed) async {
       );
     }
 
-    // Last: a full rebuild, and then everything is exactly in sync.
+    // Last: a full repair, and then everything is exactly in sync.
     ahead += const Duration(minutes: 2);
     final opened = await openSqliteMetadataStore(
       factory: databaseFactoryFfi,
@@ -289,11 +289,11 @@ Future<void> runSeed(int seed) async {
       metadata: opened.store,
       now: now,
     );
-    await backend.rebuilt;
-    await opened.store.markRebuildNeeded('files');
+    await backend.repaired;
+    await opened.store.markRepairNeeded('files');
     final listing = await files.list('')
       ..sort((a, b) => a.key.compareTo(b.key));
-    await opened.store.rebuild('files', Stream.fromIterable(listing));
+    await opened.store.repair('files', Stream.fromIterable(listing));
     await expectInSync(files, opened.store);
     model.outside.clear();
     await verifyKeys(backend, model, model.allowed.keys);
@@ -425,7 +425,7 @@ Future<void> runSession(
       metadata: dying,
       // Another tab may be in the middle of a write: a minute of grace.
       staleAfter: const Duration(minutes: 1),
-      rebuildPause: pause,
+      repairPause: pause,
       now: now,
       onError: (error, stackTrace) => errors.add((error, stackTrace)),
     );
@@ -479,10 +479,10 @@ Future<void> runSession(
 
   if (!short && killed == 0) {
     for (final tab in tabs) {
-      await tab.backend.rebuilt;
+      await tab.backend.repaired;
     }
-    final state = await tabs.first.store.rebuildState('files');
-    expect(state.done, isTrue, reason: 'the rebuild finished: $state');
+    final state = await tabs.first.store.repairState('files');
+    expect(state.done, isTrue, reason: 'the repair finished: $state');
     for (final tab in tabs) {
       await tab.backend.flush();
     }

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 580" width="900" height="580" role="img" aria-labelledby="title desc">
   <title id="title">Bytes go to a data store and records to one database, which is also the journal of what the files owe it</title>
-  <desc id="desc">Cellar calls one ComposedBackend for each partition. The backend sends bytes to that partition's data store, a folder of files in which an object is one file at its key and new bytes wait in a folder named .cellar_staged until they are an object. It sends everything else to one database shared by every partition, which holds four object stores: records (one for each object, with four indexes), totals (the bytes and count of each partition), operations (the journal: notes of files that are owed a change) and rebuilds (how far each partition's rebuild got). A record, its total and its note are written in one transaction.</desc>
+  <desc id="desc">Cellar calls one ComposedBackend for each partition. The backend sends bytes to that partition's data store, a folder of files in which an object is one file at its key and new bytes wait in a folder named .cellar_staged until they are an object. It sends everything else to one database shared by every partition, which holds four object stores: records (one for each object, with four indexes), totals (the bytes and count of each partition), operations (the journal: notes of files that are owed a change) and repairs (how far each partition's repair got). A record, its total and its note are written in one transaction.</desc>
   <style>
 svg{--bg:#ffffff;--frame:#d0d7de;--ink:#1f2328;--muted:#59636e;--line:#818b98;
 --panel:#f6f8fa;--border:#d0d7de;
@@ -96,8 +96,8 @@ text{fill:var(--ink)}
   <text x="512" y="462" class="b">operations</text>
   <text x="590" y="462" class="s">the journal: files that are owed a change</text>
   <rect x="496" y="482" width="360" height="34" rx="8" class="dev" stroke-width="1.25"/>
-  <text x="512" y="504" class="b">rebuilds</text>
-  <text x="590" y="504" class="s">how far each partition's rebuild got</text>
+  <text x="512" y="504" class="b">repairs</text>
+  <text x="590" y="504" class="s">how far each partition's repair got</text>
 
   <text x="450" y="556" class="s" text-anchor="middle">Amber marks what makes the two halves agree: bytes wait as staged until one transaction has written their record and a note.</text>
 

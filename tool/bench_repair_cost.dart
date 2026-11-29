@@ -1,14 +1,14 @@
-// What a rebuild costs, and where the time goes, over real files:
+// What a repair costs, and where the time goes, over real files:
 //
-//   dart run tool/bench_rebuild_cost.dart <files>
+//   dart run tool/bench_repair_cost.dart <files>
 //
 // It writes <files> files into a folder, then measures, with nothing else running:
 //
-// - listing the files (the only file work a rebuild does: one directory walk, and a
+// - listing the files (the only file work a repair does: one directory walk, and a
 //   look at each file's size and time), and sorting the listing;
-// - a rebuild of a database that was lost (every record to make), and one of a
+// - a repair of a database that was lost (every record to make), and one of a
 //   database in sync (nothing to change), each with the listing and without it;
-// - rebuilds where 1%, 10% and 50% of the records are missing: the work that grows
+// - repairs where 1%, 10% and 50% of the records are missing: the work that grows
 //   with what there is to put right;
 // - how many calls each operation makes to SQLite. On iOS and Android each call is a
 //   round trip over sqflite's platform channel (sqflite_common_ffi makes it a message
@@ -92,10 +92,10 @@ Future<void> main(List<String> args) async {
 
     Future<void> time(
       String label,
-      Future<RebuildReport> Function() rebuild,
+      Future<RepairReport> Function() repair,
     ) async {
       final watch = Stopwatch()..start();
-      final report = await rebuild();
+      final report = await repair();
       stdout.writeln('${label.padRight(44)} ${seconds(watch)}  $report');
     }
 
@@ -103,25 +103,25 @@ Future<void> main(List<String> args) async {
     var store = await newStore(databaseFactoryFfi);
     await time(
       'lost database, with the listing',
-      () => store.rebuild('files', listed()),
+      () => store.repair('files', listed()),
     );
     await store.close();
     store = await newStore(databaseFactoryFfi);
     await time(
       'lost database, the database alone',
-      () => store.rebuild('files', Stream.fromIterable(listing)),
+      () => store.repair('files', Stream.fromIterable(listing)),
     );
 
     // In sync: nothing to change.
-    await store.markRebuildNeeded('files');
+    await store.markRepairNeeded('files');
     await time(
       'in sync, with the listing',
-      () => store.rebuild('files', listed()),
+      () => store.repair('files', listed()),
     );
-    await store.markRebuildNeeded('files');
+    await store.markRepairNeeded('files');
     await time(
       'in sync, the database alone',
-      () => store.rebuild('files', Stream.fromIterable(listing)),
+      () => store.repair('files', Stream.fromIterable(listing)),
     );
 
     // Some records missing: what grows with what there is to put right.
@@ -130,10 +130,10 @@ Future<void> main(List<String> args) async {
       for (var i = 0; i < n; i += every) {
         await store.remove('files', key(i));
       }
-      await store.markRebuildNeeded('files');
+      await store.markRepairNeeded('files');
       await time(
         '$percent% of the records missing, the database alone',
-        () => store.rebuild('files', Stream.fromIterable(listing)),
+        () => store.repair('files', Stream.fromIterable(listing)),
       );
     }
 
@@ -145,13 +145,13 @@ Future<void> main(List<String> args) async {
         for (var i = 0; i < listing.length; i++)
           if (i % every != 0) listing[i],
       ];
-      await store.markRebuildNeeded('files');
+      await store.markRepairNeeded('files');
       await time(
         '$percent% of the files gone, the database alone',
-        () => store.rebuild('files', Stream.fromIterable(gone)),
+        () => store.repair('files', Stream.fromIterable(gone)),
       );
-      await store.markRebuildNeeded('files');
-      await store.rebuild('files', Stream.fromIterable(listing));
+      await store.markRepairNeeded('files');
+      await store.repair('files', Stream.fromIterable(listing));
     }
     for (final percent in [1, 10, 50]) {
       final every = 100 ~/ percent;
@@ -165,13 +165,13 @@ Future<void> main(List<String> args) async {
                 )
               : listing[i],
       ];
-      await store.markRebuildNeeded('files');
+      await store.markRepairNeeded('files');
       await time(
         '$percent% of the sizes changed, the database alone',
-        () => store.rebuild('files', Stream.fromIterable(resized)),
+        () => store.repair('files', Stream.fromIterable(resized)),
       );
-      await store.markRebuildNeeded('files');
-      await store.rebuild('files', Stream.fromIterable(listing));
+      await store.markRepairNeeded('files');
+      await store.repair('files', Stream.fromIterable(listing));
     }
 
     // The look in turn of a timed pass (and of an open): the next 256 records, and a
@@ -195,12 +195,12 @@ Future<void> main(List<String> args) async {
     // ── Calls to SQLite ────────────────────────────────────────────────────────
     store = await newStore(counting);
     calls.clear();
-    await store.rebuild('files', Stream.fromIterable(listing));
+    await store.repair('files', Stream.fromIterable(listing));
     final lostCalls = totalCalls();
     final lostKinds = Map.of(calls);
     calls.clear();
-    await store.markRebuildNeeded('files');
-    await store.rebuild('files', Stream.fromIterable(listing));
+    await store.markRepairNeeded('files');
+    await store.repair('files', Stream.fromIterable(listing));
     final steadyCalls = totalCalls();
     stdout
       ..writeln(
@@ -218,7 +218,7 @@ Future<void> main(List<String> args) async {
       data: data,
       metadata: store,
     );
-    await backend.rebuilt;
+    await backend.repaired;
     Future<void> count(
       String label,
       int times,

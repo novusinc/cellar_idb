@@ -13,7 +13,7 @@ import 'support/in_sync.dart';
 import 'support/kill_ops_child.dart' show content;
 
 /// What the database does when the process is killed (SIGKILL: nothing runs, nothing
-/// is flushed) in the middle of a commit and in the middle of a rebuild. SQLite's
+/// is flushed) in the middle of a commit and in the middle of a repair. SQLite's
 /// transactions are what make it come back whole, and these tests are what say so.
 void main() {
   late Directory dir;
@@ -188,13 +188,13 @@ void main() {
   );
 
   test(
-    'a kill during a rebuild leaves what it had done, and the next run goes on from there',
+    'a kill during a repair leaves what it had done, and the next run goes on from there',
     () async {
       // Killed after a few pages.
-      await runAndKill('rebuild', (l) => l == 'page 2000');
+      await runAndKill('repair', (l) => l == 'page 2000');
       var opened = await reopen();
       expect(opened.isNew, isFalse, reason: opened.events.join('; '));
-      final stopped = await opened.store.rebuildState('files');
+      final stopped = await opened.store.repairState('files');
       expect(stopped.done, isFalse);
       expect(stopped.cursor, isNotNull);
       // Each page is one transaction: the records, the totals and how far it got
@@ -207,7 +207,7 @@ void main() {
       await opened.store.close();
 
       // The next life of the application finishes it, without starting over.
-      final lines = await runAndKill('rebuild', (l) => l == 'rebuilt');
+      final lines = await runAndKill('repair', (l) => l == 'repaired');
       final firstPage = int.parse(
         lines.firstWhere((l) => l.startsWith('page ')).substring(5),
       );
@@ -217,7 +217,7 @@ void main() {
         reason: 'it went on, it did not restart',
       );
       opened = await reopen();
-      final state = await opened.store.rebuildState('files');
+      final state = await opened.store.repairState('files');
       expect(state.done, isTrue);
       expect(state.soFar.added, 40000);
       expect(await opened.store.count('files'), 40000);

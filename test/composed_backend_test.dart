@@ -29,7 +29,7 @@ class CountingLists extends ForwardingBackend {
   }
 }
 
-/// Counts the listings of the files, which nothing but a rebuild may ask for.
+/// Counts the listings of the files, which nothing but a repair may ask for.
 class CountingData extends FileDataStore {
   CountingData(super.baseDir);
 
@@ -89,8 +89,8 @@ void main() {
         now: () => clock,
         onLost: lost.add,
       );
-      // A new database: the partition's rebuild finds nothing, and is done.
-      await backend.rebuilt;
+      // A new database: the partition's repair finds nothing, and is done.
+      await backend.repaired;
       data.lists = 0;
     });
 
@@ -488,8 +488,8 @@ void main() {
           await data.deletePrefix('');
           clock = clock.add(const Duration(hours: 1));
           await backend.reconcile('');
-          // It found records with no file, and rebuilds in the background.
-          expect(await backend.rebuilt, isNotNull);
+          // It found records with no file, and repairs in the background.
+          expect(await backend.repaired, isNotNull);
           expect(await backend.list(''), isEmpty);
           expect(await metadata.totalBytes(partition: 'files'), 0);
           expect(lost, isNotEmpty);
@@ -513,7 +513,7 @@ void main() {
             now: () => clock,
             onLost: lost.add,
           );
-          expect(await backend.rebuilt, isNotNull);
+          expect(await backend.repaired, isNotNull);
           expect(await backend.list(''), isEmpty);
           expect(await metadata.totalBytes(partition: 'files'), 0);
           expect(lost, isNotEmpty);
@@ -521,7 +521,7 @@ void main() {
       );
 
       test(
-        'files removed from outside here and there are found in turn, and dropped without a rebuild',
+        'files removed from outside here and there are found in turn, and dropped without a repair',
         () async {
           for (var i = 0; i < 600; i++) {
             await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
@@ -534,13 +534,13 @@ void main() {
             await backend.reconcile('');
           }
           expect(lost..sort(), ['k100', 'k350', 'k590']);
-          expect(data.lists, 0, reason: 'no rebuild');
+          expect(data.lists, 0, reason: 'no repair');
           expect(await backend.list(''), hasLength(597));
           expect(await metadata.totalBytes(partition: 'files'), 5970);
         },
       );
 
-      test('files found gone in bulk, in turn, start a rebuild', () async {
+      test('files found gone in bulk, in turn, start a repair', () async {
         for (var i = 0; i < 300; i++) {
           await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
         }
@@ -549,7 +549,7 @@ void main() {
           await data.delete('k${i.toString().padLeft(3, '0')}');
         }
         await backend.reconcile('');
-        expect(await backend.rebuilt, isNotNull);
+        expect(await backend.repaired, isNotNull);
         expect(await backend.list(''), hasLength(300 - 94));
         await expectInSync(data, metadata);
       });
@@ -569,7 +569,7 @@ void main() {
         );
         await backend.checked;
         expect(lost, ['k30']);
-        expect(data.lists, 0, reason: 'no rebuild');
+        expect(data.lists, 0, reason: 'no repair');
       });
 
       test('an open of a healthy partition lists nothing', () async {
@@ -584,13 +584,13 @@ void main() {
           metadata: metadata,
           now: () => clock,
         );
-        await backend.rebuilt;
+        await backend.repaired;
         expect(data.lists, 0);
         expect(await backend.list(''), hasLength(40));
       });
 
       test(
-        'while a lost database is rebuilt, a delete of an object whose record is not back yet stays deleted',
+        'while a lost database is repaired, a delete of an object whose record is not back yet stays deleted',
         () async {
           for (var i = 0; i < 300; i++) {
             await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
@@ -610,14 +610,14 @@ void main() {
             data: data,
             metadata: metadata,
             now: () => clock,
-            rebuildPause: const Duration(milliseconds: 20),
+            repairPause: const Duration(milliseconds: 20),
           );
           // The last keys, which the walk reaches last.
           await backend.delete('k299');
           await backend.deletePrefix('k28');
           await backend.copy('k297', 'copy');
           await backend.updateMetadata('k296', metadata: {'a': 'b'});
-          await backend.rebuilt;
+          await backend.repaired;
           expect(await backend.exists('k299'), isFalse);
           expect(await data.exists('k299'), isFalse);
           expect(await backend.list('k28'), isEmpty);
@@ -629,7 +629,7 @@ void main() {
       );
 
       test(
-        'a rebuild marked needed again while it runs begins again with a new listing, and finishes',
+        'a repair marked needed again while it runs begins again with a new listing, and finishes',
         () async {
           for (var i = 0; i < 300; i++) {
             await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
@@ -649,24 +649,24 @@ void main() {
             data: data,
             metadata: metadata,
             now: () => clock,
-            rebuildPause: const Duration(milliseconds: 20),
+            repairPause: const Duration(milliseconds: 20),
           );
-          // Files removed from outside, found once the rebuild has begun its walk.
-          while ((await metadata.rebuildState('files')).cursor == null) {
+          // Files removed from outside, found once the repair has begun its walk.
+          while ((await metadata.repairState('files')).cursor == null) {
             await Future<void>.delayed(const Duration(milliseconds: 2));
           }
           await data.delete('k000');
-          await metadata.markRebuildNeeded('files');
-          final report = await backend.rebuilt;
+          await metadata.markRepairNeeded('files');
+          final report = await backend.repaired;
           expect(report, isNotNull);
-          expect((await metadata.rebuildState('files')).done, isTrue);
+          expect((await metadata.repairState('files')).done, isTrue);
           expect(data.lists, 2, reason: 'listed again');
           expect(await backend.list(''), hasLength(299));
         },
       );
 
       test(
-        'a listing is taken after the rebuild it is for is taken, so a mark that comes between is never missed',
+        'a listing is taken after the repair it is for is taken, so a mark that comes between is never missed',
         () async {
           for (var i = 0; i < 20; i++) {
             await backend.write('k$i', bytes(10));
@@ -686,7 +686,7 @@ void main() {
             final note = await metadata.removeLogged('files', 'k7');
             await data.delete('k7');
             await metadata.clearOperations([note]);
-            await metadata.markRebuildNeeded('files');
+            await metadata.markRepairNeeded('files');
           };
           backend = await ComposedBackend.open(
             partition: 'files',
@@ -694,7 +694,7 @@ void main() {
             metadata: metadata,
             now: () => clock,
           );
-          await backend.rebuilt;
+          await backend.repaired;
           expect(await metadata.get('files', 'k7'), isNull);
           await backend.flush();
           await expectInSync(data, metadata);
@@ -702,7 +702,7 @@ void main() {
       );
 
       test(
-        'an open where one process owns the stores takes up a rebuild whose runner was killed, without waiting for its lease',
+        'an open where one process owns the stores takes up a repair whose runner was killed, without waiting for its lease',
         () async {
           for (var i = 0; i < 20; i++) {
             await backend.write('k$i', bytes(10));
@@ -716,7 +716,7 @@ void main() {
             'meta.db',
             now: () => clock,
           );
-          // The process before was killed in the middle of the rebuild: its runner
+          // The process before was killed in the middle of the repair: its runner
           // (another connection) wrote a page, and its lease is fresh.
           final killed = await IdbFileMetadataStore.open(
             factory,
@@ -733,19 +733,19 @@ void main() {
             }
           }
 
-          final dead = killed.rebuild('files', stalled(), pageSize: 1);
-          while ((await metadata.rebuildState('files')).cursor == null) {
+          final dead = killed.repair('files', stalled(), pageSize: 1);
+          while ((await metadata.repairState('files')).cursor == null) {
             await Future<void>.delayed(const Duration(milliseconds: 2));
           }
-          expect((await metadata.rebuildState('files')).heldElsewhere, isTrue);
+          expect((await metadata.repairState('files')).heldElsewhere, isTrue);
           backend = await ComposedBackend.open(
             partition: 'files',
             data: data,
             metadata: metadata,
             now: () => clock,
           );
-          expect(await backend.rebuilt, isNotNull);
-          expect((await metadata.rebuildState('files')).done, isTrue);
+          expect(await backend.repaired, isNotNull);
+          expect((await metadata.repairState('files')).done, isTrue);
           expect(await backend.list(''), hasLength(20));
           never.complete();
           await dead;
@@ -781,14 +781,14 @@ void main() {
       );
 
       test(
-        'a file put at a key behind the cache\'s back is not an object until a rebuild adopts it',
+        'a file put at a key behind the cache\'s back is not an object until a repair adopts it',
         () async {
           await data.write('orphan', bytes(20));
           expect(await backend.exists('orphan'), isFalse);
           expect(await backend.list(''), isEmpty);
-          // Marked, and then listed: the order a rebuild must have.
-          await metadata.markRebuildNeeded('files');
-          await metadata.rebuild(
+          // Marked, and then listed: the order a repair must have.
+          await metadata.markRepairNeeded('files');
+          await metadata.repair(
             'files',
             Stream.fromIterable(await data.list('')),
           );
@@ -820,35 +820,35 @@ void main() {
       }
 
       test(
-        'is rebuilt in the background, and open does not wait for it',
+        'is repaired in the background, and open does not wait for it',
         () async {
           final fresh = await loseTheDatabase(300);
           addTearDown(fresh.close);
-          RebuildReport? told;
+          RepairReport? told;
           final next = await ComposedBackend.open(
             partition: 'files',
             data: data,
             metadata: fresh,
-            rebuildPause: const Duration(milliseconds: 5),
-            onRebuilt: (report) => told = report,
+            repairPause: const Duration(milliseconds: 5),
+            onRepaired: (report) => told = report,
           );
           addTearDown(next.dispose);
           // Open has returned; the records are not all back.
           expect(await fresh.count('files'), lessThan(300));
 
-          final report = await next.rebuilt;
+          final report = await next.repaired;
 
-          expect(report, const RebuildReport(added: 300));
+          expect(report, const RepairReport(added: 300));
           expect(told, report);
           expect(await fresh.count('files'), 300);
-          expect((await fresh.rebuildState('files')).done, isTrue);
+          expect((await fresh.repairState('files')).done, isTrue);
           await next.dispose();
           await expectInSync(data, fresh);
         },
       );
 
       test(
-        'an object looked up before the rebuild reaches it is found, and its record made there and then',
+        'an object looked up before the repair reaches it is found, and its record made there and then',
         () async {
           final fresh = await loseTheDatabase(600);
           addTearDown(fresh.close);
@@ -857,11 +857,11 @@ void main() {
             data: data,
             metadata: fresh,
             // Slow, so that the lookups below come first.
-            rebuildPause: const Duration(seconds: 5),
+            repairPause: const Duration(seconds: 5),
           );
           addTearDown(next.dispose);
 
-          // The last key, which a rebuild in key order reaches last.
+          // The last key, which a repair in key order reaches last.
           final info = await next.head('k0599');
 
           expect(
@@ -873,12 +873,12 @@ void main() {
           expect(await next.exists('k0598'), isTrue);
           expect(await next.read('k0599'), bytes(10 + 599 % 7, 599));
           expect(await next.exists('nope'), isFalse);
-          expect((await fresh.rebuildState('files')).done, isFalse);
+          expect((await fresh.repairState('files')).done, isFalse);
         },
       );
 
       test(
-        'a rebuild cut short by a close goes on from where it stopped at the next open',
+        'a repair cut short by a close goes on from where it stopped at the next open',
         () async {
           final fresh = await loseTheDatabase(1200);
           addTearDown(fresh.close);
@@ -886,12 +886,12 @@ void main() {
             partition: 'files',
             data: data,
             metadata: fresh,
-            rebuildPause: const Duration(milliseconds: 200),
+            repairPause: const Duration(milliseconds: 200),
           );
-          // The application is closed with the rebuild under way.
+          // The application is closed with the repair under way.
           await Future<void>.delayed(const Duration(milliseconds: 100));
           await first.dispose();
-          final stopped = await fresh.rebuildState('files');
+          final stopped = await fresh.repairState('files');
           expect(stopped.done, isFalse);
           expect(stopped.cursor, isNotNull);
           expect(stopped.soFar.added, inInclusiveRange(1, 1199));
@@ -900,12 +900,12 @@ void main() {
             partition: 'files',
             data: data,
             metadata: fresh,
-            rebuildPause: Duration.zero,
+            repairPause: Duration.zero,
           );
           addTearDown(second.dispose);
-          final report = await second.rebuilt;
+          final report = await second.repaired;
 
-          expect(report, const RebuildReport(added: 1200));
+          expect(report, const RepairReport(added: 1200));
           expect(await fresh.count('files'), 1200);
           await second.dispose();
           await expectInSync(data, fresh);
@@ -913,9 +913,9 @@ void main() {
       );
 
       test(
-        'once it is rebuilt, a lookup of a key with no record does not look for a file',
+        'once it is repaired, a lookup of a key with no record does not look for a file',
         () async {
-          // The rebuild is done (setUp waited for it): a file with no record is not an
+          // The repair is done (setUp waited for it): a file with no record is not an
           // object, as it is not at any other time.
           await data.write('stray', bytes(5));
           expect(await backend.head('stray'), isNull);

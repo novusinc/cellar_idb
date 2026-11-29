@@ -146,7 +146,7 @@ Future<SqliteFileInspection> inspectSqliteFile(
 /// have anyway, and the inspection that follows says so.
 ///
 /// Edge case E25 (docs/DESIGN.md, section 12): without it, a crash in the middle of a
-/// commit cost a healthy database (set aside, rebuilt, and what the snapshot did not
+/// commit cost a healthy database (set aside, repaired, and what the snapshot did not
 /// have lost). Found by the kill test, which did it now and then; guarded by "a kill
 /// in the middle of a transaction is rolled back at the next open, and the database is
 /// kept".

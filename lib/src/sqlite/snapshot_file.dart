@@ -15,7 +15,7 @@ const int snapshotFormat = 1;
 /// so it does not depend on `idb_sqflite`, and the same on every platform.
 ///
 /// It is the other copy of what is not in the bytes (content types, the caller's
-/// metadata, use counts): when the database is lost, a rebuild takes those from it
+/// metadata, use counts): when the database is lost, a repair takes those from it
 /// for every file whose record is gone. Measured: 54 KiB for 2,000 entries and 537 KiB
 /// for 20,000.
 class MetadataSnapshotter {
@@ -70,7 +70,7 @@ class MetadataSnapshotter {
     final previous = _writing;
     final next = previous.catchError((Object _) {}).then((_) async {
       if (await holdWhile?.call() ?? false) {
-        throw StateError('the records are not all rebuilt yet');
+        throw StateError('the records are not all repaired yet');
       }
       await _write();
     });
@@ -122,7 +122,7 @@ class MetadataSnapshotter {
   }
 
   /// The snapshot on disk, or null when there is none or it cannot be read. An
-  /// unreadable one is never an error: a rebuild without it loses only what the
+  /// unreadable one is never an error: a repair without it loses only what the
   /// bytes do not hold.
   Future<SnapshotLookup?> read() async {
     try {

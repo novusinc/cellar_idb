@@ -467,19 +467,19 @@ void runStoreBattery(Engine engine) {
       });
     });
 
-    group('rebuild', () {
+    group('repair', () {
       DataEntry file(String key, int size, int modified) =>
           DataEntry(key: key, size: size, modified: at(modified));
 
       // The records of these tests stand for a database whose files may have changed
       // from outside: the partition is marked, and then its files are listed, which is
-      // the order a rebuild must have (see markRebuildNeeded).
-      Future<RebuildReport> rebuildNow(
+      // the order a repair must have (see markRepairNeeded).
+      Future<RepairReport> repairNow(
         String partition,
         Iterable<DataEntry> listing,
       ) async {
-        await store.markRebuildNeeded(partition);
-        return store.rebuild(partition, Stream.fromIterable(listing));
+        await store.markRepairNeeded(partition);
+        return store.repair(partition, Stream.fromIterable(listing));
       }
 
       test(
@@ -487,11 +487,11 @@ void runStoreBattery(Engine engine) {
         () async {
           await store.commit('files', info('kept', size: 5, written: 1));
           await store.commit('files', info('gone', size: 9, written: 2));
-          final report = await rebuildNow('files', [
+          final report = await repairNow('files', [
             file('kept', 5, 1),
             file('new', 7, 3),
           ]);
-          expect(report, const RebuildReport(kept: 1, added: 1, dropped: 1));
+          expect(report, const RepairReport(kept: 1, added: 1, dropped: 1));
           expect(await store.get('files', 'gone'), isNull);
           final added = (await store.get('files', 'new'))!;
           expect(added.size, 7);
@@ -504,7 +504,7 @@ void runStoreBattery(Engine engine) {
       test('the totals follow what it adds and drops', () async {
         await store.commit('files', info('kept', size: 5));
         await store.commit('files', info('gone', size: 9));
-        await rebuildNow('files', [file('kept', 5, 0), file('new', 7, 0)]);
+        await repairNow('files', [file('kept', 5, 0), file('new', 7, 0)]);
         expect(await store.totalBytes(partition: 'files'), 12);
         expect(await store.count('files'), 2);
       });
@@ -516,7 +516,7 @@ void runStoreBattery(Engine engine) {
             'files',
             info('k', size: 5, written: 1, contentType: 'a/b'),
           );
-          final report = await rebuildNow('files', [file('k', 8, 6)]);
+          final report = await repairNow('files', [file('k', 8, 6)]);
           expect(report.kept, 1);
           final got = (await store.get('files', 'k'))!;
           expect(got.size, 8);
@@ -528,37 +528,37 @@ void runStoreBattery(Engine engine) {
 
       test('another partition is left alone', () async {
         await store.commit('other', info('o', size: 3));
-        await rebuildNow('files', [file('f', 1, 0)]);
+        await repairNow('files', [file('f', 1, 0)]);
         expect(await store.get('other', 'o'), isNotNull);
         expect(await store.totalBytes(partition: 'other'), 3);
-        expect((await store.rebuildState('other')).done, isFalse);
+        expect((await store.repairState('other')).done, isFalse);
       });
 
       test(
-        'a record committed after the rebuild was marked is left alone, though its file is not listed',
+        'a record committed after the repair was marked is left alone, though its file is not listed',
         () async {
           // A write in progress: its record is committed, and its file was not there
           // yet when the files were listed.
-          await store.markRebuildNeeded('files');
+          await store.markRepairNeeded('files');
           await store.commit('files', info('during', size: 5));
-          final report = await store.rebuild(
+          final report = await store.repair(
             'files',
             Stream.fromIterable(const []),
           );
-          expect(report, const RebuildReport(kept: 1));
+          expect(report, const RepairReport(kept: 1));
           expect(await store.get('files', 'during'), isNotNull);
           expect(await store.totalBytes(partition: 'files'), 5);
         },
       );
 
       test(
-        'what was changed before the rebuild was marked is judged by the listing, however recent',
+        'what was changed before the repair was marked is judged by the listing, however recent',
         () async {
           // No clock decides: a record committed a moment before the mark had its file
           // in place before the listing, unless something outside removed it.
           await store.commit('files', info('old', size: 5));
-          final report = await rebuildNow('files', [file('orphan', 9, 0)]);
-          expect(report, const RebuildReport(added: 1, dropped: 1));
+          final report = await repairNow('files', [file('orphan', 9, 0)]);
+          expect(report, const RepairReport(added: 1, dropped: 1));
         },
       );
 
@@ -566,45 +566,45 @@ void runStoreBattery(Engine engine) {
         // New bytes are staged, never put at a key, before their record exists. So
         // a file at a key with no record, and nothing owed for it, lost its record,
         // and leaving it for "the next pass" would leave it for ever.
-        final report = await rebuildNow('files', [file('new', 9, 3599)]);
-        expect(report, const RebuildReport(added: 1));
+        final report = await repairNow('files', [file('new', 9, 3599)]);
+        expect(report, const RepairReport(added: 1));
         expect(await store.get('files', 'new'), isNotNull);
       });
 
       test(
         'a record committed while a long listing ran is not dropped for the file the listing missed',
         () async {
-          await store.markRebuildNeeded('files');
+          await store.markRepairNeeded('files');
           Stream<DataEntry> slowListing() async* {
             await store.commit('files', info('during', size: 5));
           }
 
-          final report = await store.rebuild('files', slowListing());
-          expect(report, const RebuildReport(kept: 1));
+          final report = await store.repair('files', slowListing());
+          expect(report, const RepairReport(kept: 1));
           expect(await store.get('files', 'during'), isNotNull);
           expect(await store.totalBytes(partition: 'files'), 5);
         },
       );
 
       test(
-        'a file moved in while the rebuild is pending, which keeps the old time it had, is left alone',
+        'a file moved in while the repair is pending, which keeps the old time it had, is left alone',
         () async {
-          await store.markRebuildNeeded('files');
+          await store.markRepairNeeded('files');
           // Its bytes were last written a month ago; its record is a moment old.
           await store.commit(
             'files',
             info('moved', size: 5, written: -30 * 24 * 3600),
           );
-          final report = await store.rebuild(
+          final report = await store.repair(
             'files',
             Stream.fromIterable(const []),
           );
-          expect(report, const RebuildReport(kept: 1));
+          expect(report, const RepairReport(kept: 1));
           expect(await store.get('files', 'moved'), isNotNull);
         },
       );
 
-      group('what the cache changes while a rebuild walks', () {
+      group('what the cache changes while a repair walks', () {
         // A listing is taken once, before the walk, and the walk takes minutes on a
         // large partition: the cache goes on writing and deleting meanwhile, and the
         // journal settles and clears its notes in about a second. These are the
@@ -628,8 +628,8 @@ void runStoreBattery(Engine engine) {
               yield file('b', 9, 0);
             }
 
-            final report = await store.rebuild('files', listing(), pageSize: 1);
-            expect(report, const RebuildReport(added: 1));
+            final report = await store.repair('files', listing(), pageSize: 1);
+            expect(report, const RepairReport(added: 1));
             expect(await store.get('files', 'b'), isNull);
             expect(await store.check(), isEmpty);
           },
@@ -646,7 +646,7 @@ void runStoreBattery(Engine engine) {
             for (var i = 0; i < n; i++) {
               await store.commit('files', info(key(i), size: 3));
             }
-            await store.markRebuildNeeded('files');
+            await store.markRepairNeeded('files');
             final evicted = [for (var i = 1040; i < 1060; i++) key(i)];
             Stream<DataEntry> listing() async* {
               for (var i = 0; i < n; i++) {
@@ -660,7 +660,7 @@ void runStoreBattery(Engine engine) {
               }
             }
 
-            await store.rebuild('files', listing());
+            await store.repair('files', listing());
             for (final key in evicted) {
               expect(await store.get('files', key), isNull, reason: key);
             }
@@ -681,14 +681,14 @@ void runStoreBattery(Engine engine) {
               info('late', size: 5),
               staged: '1-late',
             );
-            await store.markRebuildNeeded('files');
+            await store.markRepairNeeded('files');
             Stream<DataEntry> listing() async* {
               yield file('a', 1, 0);
               await store.clearOperations([note]);
               now = now.add(const Duration(hours: 1));
             }
 
-            final report = await store.rebuild('files', listing(), pageSize: 1);
+            final report = await store.repair('files', listing(), pageSize: 1);
             expect(report.dropped, 0);
             expect((await store.get('files', 'late'))!.size, 5);
           },
@@ -700,7 +700,7 @@ void runStoreBattery(Engine engine) {
             // An orphan under the prefix is in the listing, and the prefix's files are
             // deleted (records or not) before the walk gets there.
             await store.commit('files', info('user/u1/x', size: 2));
-            await store.markRebuildNeeded('files');
+            await store.markRepairNeeded('files');
             Stream<DataEntry> listing() async* {
               yield file('a', 1, 0);
               final note = await store.removePrefixLogged('files', 'user/u1/');
@@ -709,7 +709,7 @@ void runStoreBattery(Engine engine) {
               yield file('user/u1/x', 2, 0);
             }
 
-            await store.rebuild('files', listing(), pageSize: 1);
+            await store.repair('files', listing(), pageSize: 1);
             expect(await store.list('files', 'user/u1/'), isEmpty);
             expect(await store.check(), isEmpty);
           },
@@ -730,7 +730,7 @@ void runStoreBattery(Engine engine) {
             final prefix = await store.removePrefixLogged('files', 'gone/');
             expect(prefix, isNotNull);
             await store.clearOperations([note, prefix]);
-            final report = await store.rebuild(
+            final report = await store.repair(
               'files',
               Stream.fromIterable([
                 file('gone/x', 3, 0),
@@ -748,27 +748,24 @@ void runStoreBattery(Engine engine) {
             // Removed from outside after the listing; a read found it gone and dropped
             // its record. The listing still shows the file.
             await store.commit('files', info('k', size: 5));
-            await store.markRebuildNeeded('files');
+            await store.markRepairNeeded('files');
             Stream<DataEntry> listing() async* {
               yield file('a', 1, 0);
               await store.remove('files', 'k');
               yield file('k', 5, 0);
             }
 
-            await store.rebuild('files', listing(), pageSize: 1);
+            await store.repair('files', listing(), pageSize: 1);
             expect(await store.get('files', 'k'), isNull);
           },
         );
 
         test(
-          'once the rebuild is done, nothing is noted any more and what was is let go',
+          'once the repair is done, nothing is noted any more and what was is let go',
           () async {
             await store.commit('files', info('a', size: 1));
-            await store.rebuild(
-              'files',
-              Stream.fromIterable([file('a', 1, 0)]),
-            );
-            expect((await store.rebuildState('files')).done, isTrue);
+            await store.repair('files', Stream.fromIterable([file('a', 1, 0)]));
+            expect((await store.repairState('files')).done, isTrue);
             await store.commit('files', info('b', size: 1));
             final txn = store.database.transaction(
               IdbFileMetadataStore.changedStore,
@@ -784,16 +781,16 @@ void runStoreBattery(Engine engine) {
       });
 
       test('an empty partition and an empty listing', () async {
-        expect(await rebuildNow('files', const []), const RebuildReport());
+        expect(await repairNow('files', const []), const RepairReport());
         expect(await store.totalBytes(partition: 'files'), 0);
-        expect((await store.rebuildState('files')).done, isTrue);
+        expect((await store.repairState('files')).done, isTrue);
       });
 
       test(
         'a listing that is not in the order of the keys is refused',
         () async {
           await expectLater(
-            rebuildNow('files', [file('b', 1, 0), file('a', 1, 0)]),
+            repairNow('files', [file('b', 1, 0), file('a', 1, 0)]),
             throwsArgumentError,
           );
         },
@@ -812,45 +809,42 @@ void runStoreBattery(Engine engine) {
           info('writing', size: 9),
           staged: '1-a',
         );
-        final report = await rebuildNow('files', [
+        final report = await repairNow('files', [
           file('deleting', 5, 0),
           file('writing', 5, 0),
         ]);
-        expect(report, const RebuildReport(kept: 1));
+        expect(report, const RepairReport(kept: 1));
         expect(await store.get('files', 'deleting'), isNull);
         expect((await store.get('files', 'writing'))!.size, 9);
       });
 
-      test(
-        'a total that is wrong is put right when the rebuild ends',
-        () async {
-          for (var i = 0; i < 5; i++) {
-            await store.commit('files', info('k$i', size: 10));
-          }
-          final txn = store.database.transaction(
-            IdbFileMetadataStore.totalsStore,
-            idbModeReadWrite,
-          );
-          await txn.objectStore(IdbFileMetadataStore.totalsStore).put({
-            'partition': 'files',
-            'bytes': 1,
-            'count': 99,
-          });
-          await txn.completed;
-          expect(await store.check(), isNotEmpty);
-          await rebuildNow('files', [
-            for (var i = 0; i < 5; i++) file('k$i', 10, 0),
-          ]);
-          expect(await store.totalBytes(partition: 'files'), 50);
-          expect(await store.count('files'), 5);
-          expect(await store.check(), isEmpty);
-        },
-      );
+      test('a total that is wrong is put right when the repair ends', () async {
+        for (var i = 0; i < 5; i++) {
+          await store.commit('files', info('k$i', size: 10));
+        }
+        final txn = store.database.transaction(
+          IdbFileMetadataStore.totalsStore,
+          idbModeReadWrite,
+        );
+        await txn.objectStore(IdbFileMetadataStore.totalsStore).put({
+          'partition': 'files',
+          'bytes': 1,
+          'count': 99,
+        });
+        await txn.completed;
+        expect(await store.check(), isNotEmpty);
+        await repairNow('files', [
+          for (var i = 0; i < 5; i++) file('k$i', 10, 0),
+        ]);
+        expect(await store.totalBytes(partition: 'files'), 50);
+        expect(await store.count('files'), 5);
+        expect(await store.check(), isEmpty);
+      });
     });
 
     group('the journal of file operations', () {
-      // A database in use: its partition was rebuilt once, when it was made.
-      setUp(() => store.rebuild('files', Stream.fromIterable(const [])));
+      // A database in use: its partition was repaired once, when it was made.
+      setUp(() => store.repair('files', Stream.fromIterable(const [])));
 
       test(
         'commitStaged writes the record, the total and a note, together',
@@ -1043,7 +1037,7 @@ void runStoreBattery(Engine engine) {
       );
     });
 
-    group('rebuild, in pages, that takes up where it stopped', () {
+    group('repair, in pages, that takes up where it stopped', () {
       String key(int i) => 'k${i.toString().padLeft(5, '0')}';
       List<DataEntry> files(int n) => [
         for (var i = 0; i < n; i++)
@@ -1051,27 +1045,27 @@ void runStoreBattery(Engine engine) {
       ];
 
       test(
-        'a partition that was never rebuilt in this database is pending from the start',
+        'a partition that was never repaired in this database is pending from the start',
         () async {
-          final state = await store.rebuildState('files');
+          final state = await store.repairState('files');
           expect(state.done, isFalse);
           expect(state.cursor, isNull);
-          expect(state.soFar, const RebuildReport());
+          expect(state.soFar, const RepairReport());
         },
       );
 
       test(
         'more files than a page are all given records, and the totals follow',
         () async {
-          final report = await store.rebuild(
+          final report = await store.repair(
             'files',
             Stream.fromIterable(files(1037)),
           );
-          expect(report, const RebuildReport(added: 1037));
+          expect(report, const RepairReport(added: 1037));
           expect(await store.count('files'), 1037);
           expect(await store.totalBytes(partition: 'files'), 1037 * 3);
           expect(await store.check(), isEmpty);
-          final state = await store.rebuildState('files');
+          final state = await store.repairState('files');
           expect(state.done, isTrue);
           expect(state.cursor, isNull);
         },
@@ -1080,29 +1074,29 @@ void runStoreBattery(Engine engine) {
       test(
         'more records than a page whose files are gone are all dropped',
         () async {
-          await store.rebuild('files', Stream.fromIterable(files(1037)));
-          await store.markRebuildNeeded('files');
-          final report = await store.rebuild(
+          await store.repair('files', Stream.fromIterable(files(1037)));
+          await store.markRepairNeeded('files');
+          final report = await store.repair(
             'files',
             Stream.fromIterable(files(2)),
           );
-          expect(report, const RebuildReport(kept: 2, dropped: 1035));
+          expect(report, const RepairReport(kept: 2, dropped: 1035));
           expect(await store.count('files'), 2);
           expect(await store.totalBytes(partition: 'files'), 6);
         },
       );
 
-      test('the store answers while a rebuild runs', () async {
+      test('the store answers while a repair runs', () async {
         const n = 2000;
         now = at(3600);
         final seen = <int>{};
-        final rebuild = store.rebuild('files', Stream.fromIterable(files(n)));
+        final repair = store.repair('files', Stream.fromIterable(files(n)));
         var done = false;
-        unawaited(rebuild.whenComplete(() => done = true));
+        unawaited(repair.whenComplete(() => done = true));
         while (!done) {
           seen.add(await store.count('files'));
         }
-        await rebuild;
+        await repair;
         // Not all at once: a reader between two pages finds some of the records.
         expect(
           seen.where((count) => count > 0 && count < n),
@@ -1113,43 +1107,43 @@ void runStoreBattery(Engine engine) {
       });
 
       test(
-        'a rebuild that is stopped has written down how far it got, and the next one goes on from there',
+        'a repair that is stopped has written down how far it got, and the next one goes on from there',
         () async {
           now = at(3600);
           var pages = 0;
-          final first = await store.rebuild(
+          final first = await store.repair(
             'files',
             Stream.fromIterable(files(1200)),
             pageSize: 100,
             stop: () => ++pages == 3,
           );
-          expect(first, const RebuildReport(added: 300));
-          var state = await store.rebuildState('files');
+          expect(first, const RepairReport(added: 300));
+          var state = await store.repairState('files');
           expect(state.done, isFalse);
           expect(state.cursor, key(299));
           expect(await store.count('files'), 300);
 
           // What it already dealt with is not looked at again: a record removed behind
-          // it stays removed, where a rebuild from the start would make it again.
+          // it stays removed, where a repair from the start would make it again.
           await store.remove('files', key(5));
-          final second = await store.rebuild(
+          final second = await store.repair(
             'files',
             Stream.fromIterable(files(1200)),
             pageSize: 100,
           );
-          expect(second, const RebuildReport(added: 1200));
+          expect(second, const RepairReport(added: 1200));
           expect(await store.get('files', key(5)), isNull);
           expect(await store.count('files'), 1199);
-          state = await store.rebuildState('files');
+          state = await store.repairState('files');
           expect(state.done, isTrue);
-          expect(state.soFar, const RebuildReport(added: 1200));
+          expect(state.soFar, const RepairReport(added: 1200));
         },
       );
 
       test('progress is told after each page', () async {
         now = at(3600);
         final told = <int>[];
-        await store.rebuild(
+        await store.repair(
           'files',
           Stream.fromIterable(files(250)),
           pageSize: 100,
@@ -1160,33 +1154,33 @@ void runStoreBattery(Engine engine) {
 
       test('a second call while one runs is given the one that runs', () async {
         now = at(3600);
-        final first = store.rebuild('files', Stream.fromIterable(files(600)));
-        final second = store.rebuild('files', Stream.fromIterable(files(600)));
+        final first = store.repair('files', Stream.fromIterable(files(600)));
+        final second = store.repair('files', Stream.fromIterable(files(600)));
         expect(await second, await first);
         expect(await store.count('files'), 600);
       });
 
       test(
-        'a partition said to need a rebuild is pending again, from the start',
+        'a partition said to need a repair is pending again, from the start',
         () async {
           now = at(3600);
-          await store.rebuild('files', Stream.fromIterable(files(10)));
-          expect((await store.rebuildState('files')).done, isTrue);
-          await store.markRebuildNeeded('files');
-          final state = await store.rebuildState('files');
+          await store.repair('files', Stream.fromIterable(files(10)));
+          expect((await store.repairState('files')).done, isTrue);
+          await store.markRepairNeeded('files');
+          final state = await store.repairState('files');
           expect(state.done, isFalse);
           expect(state.cursor, isNull);
-          expect(state.soFar, const RebuildReport());
+          expect(state.soFar, const RepairReport());
         },
       );
 
       test('a partition that is in sync is left as it is', () async {
-        await store.rebuild('files', Stream.fromIterable(files(3)));
-        final again = await store.rebuild(
+        await store.repair('files', Stream.fromIterable(files(3)));
+        final again = await store.repair(
           'files',
           Stream.fromIterable(const []),
         );
-        expect(again, const RebuildReport(added: 3), reason: 'the last one');
+        expect(again, const RepairReport(added: 3), reason: 'the last one');
         expect(await store.count('files'), 3, reason: 'nothing dropped');
       });
 
@@ -1216,28 +1210,28 @@ void runStoreBattery(Engine engine) {
         }
 
         test(
-          'a second connection does not run a rebuild that another holds, and is told so',
+          'a second connection does not run a repair that another holds, and is told so',
           () async {
             final release = Completer<void>();
-            final first = store.rebuild(
+            final first = store.repair(
               'files',
               held(release, 300),
               pageSize: 1,
             );
             // Wait for the first page, which takes the lease.
-            while ((await other.rebuildState('files')).cursor == null) {
+            while ((await other.repairState('files')).cursor == null) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
-            final second = await other.rebuild(
+            final second = await other.repair(
               'files',
               Stream.fromIterable(files(300)),
             );
             expect(second.added, lessThan(300), reason: 'it did not run');
-            expect((await other.rebuildState('files')).heldElsewhere, isTrue);
-            expect((await store.rebuildState('files')).heldElsewhere, isFalse);
+            expect((await other.repairState('files')).heldElsewhere, isTrue);
+            expect((await store.repairState('files')).heldElsewhere, isFalse);
             release.complete();
-            expect(await first, const RebuildReport(added: 300));
-            final state = await other.rebuildState('files');
+            expect(await first, const RepairReport(added: 300));
+            final state = await other.repairState('files');
             expect(state.done, isTrue);
             expect(state.heldElsewhere, isFalse);
           },
@@ -1246,44 +1240,44 @@ void runStoreBattery(Engine engine) {
         test(
           'a runner that stops gives the lease up, and another takes it at once',
           () async {
-            await store.rebuild(
+            await store.repair(
               'files',
               Stream.fromIterable(files(1200)),
               pageSize: 100,
               stop: () => true,
             );
-            expect((await other.rebuildState('files')).heldElsewhere, isFalse);
-            final report = await other.rebuild(
+            expect((await other.repairState('files')).heldElsewhere, isFalse);
+            final report = await other.repair(
               'files',
               Stream.fromIterable(files(1200)),
             );
-            expect(report, const RebuildReport(added: 1200));
+            expect(report, const RepairReport(added: 1200));
           },
         );
 
         test(
-          'the lease of a runner that died runs out, and the rebuild is taken over where it stopped',
+          'the lease of a runner that died runs out, and the repair is taken over where it stopped',
           () async {
             final release = Completer<void>();
             // The first runner takes a page, then never writes another: killed.
-            unawaited(store.rebuild('files', held(release, 300), pageSize: 1));
-            while ((await other.rebuildState('files')).cursor == null) {
+            unawaited(store.repair('files', held(release, 300), pageSize: 1));
+            while ((await other.repairState('files')).cursor == null) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
-            otherNow = t0.add(rebuildLease + const Duration(seconds: 1));
-            expect((await other.rebuildState('files')).heldElsewhere, isFalse);
-            final report = await other.rebuild(
+            otherNow = t0.add(repairLease + const Duration(seconds: 1));
+            expect((await other.repairState('files')).heldElsewhere, isFalse);
+            final report = await other.repair(
               'files',
               Stream.fromIterable(files(300)),
             );
-            expect(report, const RebuildReport(added: 300));
-            expect((await other.rebuildState('files')).done, isTrue);
-            // The first, woken, finds the rebuild is no longer its own, and stops
+            expect(report, const RepairReport(added: 300));
+            expect((await other.repairState('files')).done, isTrue);
+            // The first, woken, finds the repair is no longer its own, and stops
             // without writing.
             release.complete();
             await Future<void>.delayed(const Duration(milliseconds: 50));
             expect(await store.count('files'), 300);
-            expect((await store.rebuildState('files')).done, isTrue);
+            expect((await store.repairState('files')).done, isTrue);
           },
         );
 
@@ -1291,21 +1285,17 @@ void runStoreBattery(Engine engine) {
           'a caller that knows no other runner is alive takes a lease that is still fresh',
           () async {
             final release = Completer<void>();
-            final dead = store.rebuild(
-              'files',
-              held(release, 300),
-              pageSize: 1,
-            );
-            while ((await other.rebuildState('files')).cursor == null) {
+            final dead = store.repair('files', held(release, 300), pageSize: 1);
+            while ((await other.repairState('files')).cursor == null) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
-            expect((await other.rebuildState('files')).heldElsewhere, isTrue);
-            final report = await other.rebuild(
+            expect((await other.repairState('files')).heldElsewhere, isTrue);
+            final report = await other.repair(
               'files',
               Stream.fromIterable(files(300)),
               takeOver: true,
             );
-            expect(report, const RebuildReport(added: 300));
+            expect(report, const RepairReport(added: 300));
             release.complete();
             await dead;
             expect(await store.count('files'), 300);
@@ -1316,17 +1306,17 @@ void runStoreBattery(Engine engine) {
           'a lease that ends further ahead than a lease is long is taken for one that ran out',
           () async {
             final release = Completer<void>();
-            final running = store.rebuild(
+            final running = store.repair(
               'files',
               held(release, 3),
               pageSize: 1,
             );
-            while ((await other.rebuildState('files')).cursor == null) {
+            while ((await other.repairState('files')).cursor == null) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
             // The other connection's clock is a day behind (it was put back).
             otherNow = t0.subtract(const Duration(days: 1));
-            expect((await other.rebuildState('files')).heldElsewhere, isFalse);
+            expect((await other.repairState('files')).heldElsewhere, isFalse);
             release.complete();
             await running;
           },
@@ -1334,31 +1324,31 @@ void runStoreBattery(Engine engine) {
       });
 
       test(
-        'marked needed again while it runs, a rebuild stops at its next page and begins again from the start',
+        'marked needed again while it runs, a repair stops at its next page and begins again from the start',
         () async {
           final marked = Completer<void>();
           Stream<DataEntry> listing() async* {
             for (var i = 0; i < 300; i++) {
               if (i == 100) {
-                await store.markRebuildNeeded('files');
+                await store.markRepairNeeded('files');
                 marked.complete();
               }
               yield DataEntry(key: key(i), size: 3, modified: at(0));
             }
           }
 
-          await store.rebuild('files', listing(), pageSize: 10);
+          await store.repair('files', listing(), pageSize: 10);
           await marked.future;
-          final state = await store.rebuildState('files');
+          final state = await store.repairState('files');
           expect(state.done, isFalse);
           expect(state.cursor, isNull, reason: 'from the start');
-          expect(state.soFar, const RebuildReport());
-          final again = await store.rebuild(
+          expect(state.soFar, const RepairReport());
+          final again = await store.repair(
             'files',
             Stream.fromIterable(files(300)),
           );
           expect(again.added + again.kept, 300);
-          expect((await store.rebuildState('files')).done, isTrue);
+          expect((await store.repairState('files')).done, isTrue);
         },
       );
 
@@ -1366,7 +1356,7 @@ void runStoreBattery(Engine engine) {
         String key3(int i) => 'k${i.toString().padLeft(3, '0')}';
 
         setUp(() async {
-          await store.rebuild('files', Stream.fromIterable(const []));
+          await store.repair('files', Stream.fromIterable(const []));
           for (var i = 0; i < 600; i++) {
             await store.commit('files', info(key3(i), size: 1));
           }
@@ -1399,15 +1389,15 @@ void runStoreBattery(Engine engine) {
           },
         );
 
-        test('gives nothing while the rebuild is pending', () async {
-          await store.markRebuildNeeded('files');
+        test('gives nothing while the repair is pending', () async {
+          await store.markRepairNeeded('files');
           expect(await store.nextToCheck('files', 256), isEmpty);
         });
 
-        test('starts again from the first after a rebuild', () async {
+        test('starts again from the first after a repair', () async {
           await store.nextToCheck('files', 256);
-          await store.markRebuildNeeded('files');
-          await store.rebuild(
+          await store.markRepairNeeded('files');
+          await store.repair(
             'files',
             Stream.fromIterable([
               for (var i = 0; i < 600; i++)
@@ -1443,7 +1433,7 @@ void runStoreBattery(Engine engine) {
       });
 
       test(
-        'adopt leaves a key the cache changed while the rebuild was pending',
+        'adopt leaves a key the cache changed while the repair was pending',
         () async {
           // Written and deleted, and both notes cleared: the file a lookup saw a
           // moment ago may be the one the delete removed.
@@ -1465,8 +1455,8 @@ void runStoreBattery(Engine engine) {
         },
       );
 
-      test('adopt does nothing once the rebuild is done', () async {
-        await store.rebuild('files', Stream.fromIterable(const []));
+      test('adopt does nothing once the repair is done', () async {
+        await store.repair('files', Stream.fromIterable(const []));
         expect(
           await store.adopt(
             'files',

@@ -1,6 +1,6 @@
 // Run by kill_test.dart as a separate process that the test kills.
 //
-//   dart run test/support/kill_child.dart <directory> commit|rebuild|mid-transaction
+//   dart run test/support/kill_child.dart <directory> commit|repair|mid-transaction
 import 'dart:io';
 
 import 'package:cellar/cellar_lowlevel.dart';
@@ -55,7 +55,7 @@ Future<void> main(List<String> args) async {
     stdout.writeln('ready');
     // A database that was lost: every file needs its record back. One process owns the
     // database, so a lease left by the one that was killed is taken.
-    await store.rebuild(
+    await store.repair(
       'files',
       Stream.fromIterable([
         for (var i = 0; i < 40000; i++)
@@ -68,7 +68,7 @@ Future<void> main(List<String> args) async {
       takeOver: true,
       onProgress: (state) => stdout.writeln('page ${state.soFar.added}'),
     );
-    stdout.writeln('rebuilt');
+    stdout.writeln('repaired');
   }
   await store.close();
 }

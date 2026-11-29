@@ -1,14 +1,14 @@
-// Measures a rebuild on SQLite, and what the rest of the application waits meanwhile:
+// Measures a repair on SQLite, and what the rest of the application waits meanwhile:
 //
-//   dart run tool/bench_rebuild.dart <entries> [page sizes, comma separated]
+//   dart run tool/bench_repair.dart <entries> [page sizes, comma separated]
 //       [pause ms] [load|quiet]
 //
-// For each page size, a database with no records is rebuilt from a listing of
+// For each page size, a database with no records is repaired from a listing of
 // <entries> files. With `load` (the default) a client looks records up and commits new
 // ones as fast as it is answered meanwhile; with `quiet` nothing else uses the
-// database, which is the rebuild's own cost. Then the same partition is rebuilt again
+// database, which is the repair's own cost. Then the same partition is repaired again
 // with nothing to change. The listing is made up: no file is read, so what this
-// measures is the database alone (tool/bench_rebuild_cost.dart measures the files).
+// measures is the database alone (tool/bench_repair_cost.dart measures the files).
 import 'dart:async';
 import 'dart:io';
 
@@ -61,8 +61,8 @@ Future<void> main(List<String> args) async {
       final commits = <int>[];
       var done = false;
       final watch = Stopwatch()..start();
-      final rebuild = store
-          .rebuild(
+      final repair = store
+          .repair(
             'files',
             Stream.fromIterable(listing()),
             pageSize: pageSize,
@@ -83,7 +83,7 @@ Future<void> main(List<String> args) async {
         commits.add(t.elapsedMicroseconds);
         i++;
       }
-      final report = await rebuild;
+      final report = await repair;
       stdout.writeln(
         'page $pageSize ${label.padRight(6)} ${load ? 'load ' : 'quiet'} '
         'n=$n: ${(watch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s '
@@ -95,7 +95,7 @@ Future<void> main(List<String> args) async {
 
     await run('full');
     // A partition that is in sync is walked again only once it is marked.
-    await store.markRebuildNeeded('files');
+    await store.markRepairNeeded('files');
     await run('steady');
     await store.close();
     await dir.delete(recursive: true);

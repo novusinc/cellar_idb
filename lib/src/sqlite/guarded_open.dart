@@ -61,7 +61,7 @@ enum MetadataOpenEventKind {
   copiedBeforeUpgrade,
 
   /// The consistency check after the open found something wrong; every partition is
-  /// rebuilt, which puts it right.
+  /// repaired, which puts it right.
   consistencyCheckFailed,
 
   /// A copy that had been kept long enough, or a quarantined file past its time, was
@@ -79,17 +79,17 @@ class OpenedMetadata {
     required this.isNew,
   }) {
     store.snapshotSource = snapshotter.read;
-    // A database that was just made is empty until its partitions are rebuilt, and a
-    // snapshot of it would replace the one the rebuilds restore from. So nothing is
-    // written until a rebuild has been begun and none is unfinished. Edge case E22
+    // A database that was just made is empty until its partitions are repaired, and a
+    // snapshot of it would replace the one the repairs restore from. So nothing is
+    // written until a repair has been begun and none is unfinished. Edge case E22
     // (docs/DESIGN.md, section 12); guarded by "the new database does not replace the
     // snapshot before its records are back".
-    var waitingForFirstRebuild = isNew;
+    var waitingForFirstRepair = isNew;
     snapshotter.holdWhile = () async {
-      if (await store.anyRebuildUnfinished()) return true;
-      if (waitingForFirstRebuild) {
-        if (!await store.anyRebuildRecorded()) return true;
-        waitingForFirstRebuild = false;
+      if (await store.anyRepairUnfinished()) return true;
+      if (waitingForFirstRepair) {
+        if (!await store.anyRepairRecorded()) return true;
+        waitingForFirstRepair = false;
       }
       return false;
     };
@@ -98,8 +98,8 @@ class OpenedMetadata {
   /// The store, usable.
   final IdbFileMetadataStore store;
 
-  /// Writes the snapshots a rebuild restores from, and reads the latest. It does not
-  /// write while a rebuild is unfinished.
+  /// Writes the snapshots a repair restores from, and reads the latest. It does not
+  /// write while a repair is unfinished.
   final MetadataSnapshotter snapshotter;
 
   /// What happened on the way.
@@ -107,7 +107,7 @@ class OpenedMetadata {
 
   /// Whether the database was made at this open: there was none, or the one there was
   /// could not be used and was set aside. Its records come back by themselves: a
-  /// `ComposedBackend` opened on it rebuilds its partition in the background, from the
+  /// `ComposedBackend` opened on it repairs its partition in the background, from the
   /// files and the latest snapshot.
   final bool isNew;
 }
@@ -161,17 +161,17 @@ class _State {
 ///   by a newer release) or recreate the tables of (bad bookkeeping) or that is not a
 ///   database is **set aside whole** (`$name.quarantined-<time>`, only the newest
 ///   kept, for [quarantineKept]) and a new database is made
-///   ([OpenedMetadata.isNew]), whose records the backends rebuild in the background.
+///   ([OpenedMetadata.isNew]), whose records the backends repair in the background.
 /// - The database is opened through a [GuardedDatabaseFactory], so even a file that
 ///   changed between the inspection and the open is refused, not emptied.
 /// - A file at a different [format] from the last open's is **copied aside first**
 ///   (`$name.before-upgrade`, one copy). It is kept until the store has opened and
 ///   passed its check on [copyLaunches] later launches and [copyKept] has passed.
 /// - After the open the store's [IdbFileMetadataStore.check] runs; a problem marks
-///   every partition for a rebuild.
+///   every partition for a repair.
 ///
 /// A file that cannot be opened twice running is set aside too: the records are
-/// rebuilt from the bytes and the snapshot, and nothing of the bytes is touched.
+/// repaired from the bytes and the snapshot, and nothing of the bytes is touched.
 Future<OpenedMetadata> openSqliteMetadataStore({
   required DatabaseFactory factory,
   required String directory,
@@ -284,7 +284,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
   try {
     store = await open();
   } catch (_) {
-    // Once more, for what is transient; then the file is set aside and rebuilt.
+    // Once more, for what is transient; then the file is set aside and repaired.
     await Future<void>.delayed(const Duration(milliseconds: 200));
     try {
       store = await open();
@@ -298,7 +298,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
   if (problems.isNotEmpty) {
     // Every partition is checked against its files again, which also counts its
     // records and puts a wrong total right.
-    await store.markAllRebuildsNeeded();
+    await store.markAllRepairsNeeded();
     events.add(
       MetadataOpenEvent(
         MetadataOpenEventKind.consistencyCheckFailed,

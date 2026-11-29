@@ -87,16 +87,16 @@ class DyingMetadataStore implements JournaledMetadataStore {
   }
 
   @override
-  Future<RebuildReport> rebuild(
+  Future<RepairReport> repair(
     String partition,
     Stream<DataEntry> dataListing, {
     Duration pause = Duration.zero,
-    int pageSize = IdbFileMetadataStore.rebuildPageSize,
+    int pageSize = IdbFileMetadataStore.repairPageSize,
     bool takeOver = false,
     bool Function()? stop,
-    void Function(RebuildState state)? onProgress,
+    void Function(RepairState state)? onProgress,
   }) => _alive(
-    () => inner.rebuild(
+    () => inner.repair(
       partition,
       dataListing,
       pause: pause,
@@ -177,12 +177,12 @@ class DyingMetadataStore implements JournaledMetadataStore {
       _alive(() => inner.clearOperations(ids));
 
   @override
-  Future<RebuildState> rebuildState(String partition) =>
-      _alive(() => inner.rebuildState(partition));
+  Future<RepairState> repairState(String partition) =>
+      _alive(() => inner.repairState(partition));
 
   @override
-  Future<void> markRebuildNeeded(String partition) =>
-      _alive(() => inner.markRebuildNeeded(partition));
+  Future<void> markRepairNeeded(String partition) =>
+      _alive(() => inner.markRepairNeeded(partition));
 
   @override
   Future<int> count(String partition) => _alive(() => inner.count(partition));

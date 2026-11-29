@@ -32,7 +32,7 @@ const List<String> _useKeys = ['cellar.accessedAt', 'cellar.accessCount'];
 ///
 /// What this does not cover is the world outside the cache: files removed by the OS or
 /// by hand, and a database that was lost. A read that finds no file for a record drops
-/// the record (`onLost`); [reconcile] looks at a few records each pass; and `rebuild`
+/// the record (`onLost`); [reconcile] looks at a few records each pass; and `repair`
 /// on the store recreates the records from a listing when the database is new.
 ///
 /// - **`head`, `exists` and `list` come from the database** and read no body. Bytes
@@ -60,11 +60,11 @@ class ComposedBackend
     required this._metadata,
     required this.keyPrefix,
     required this._staleAfter,
-    required this._rebuildPause,
+    required this._repairPause,
     required this._now,
     this._onError,
     this._onLost,
-    this._onRebuilt,
+    this._onRepaired,
   });
 
   /// Opens a backend for [partition], keeping bytes in [data] and records in
@@ -79,19 +79,19 @@ class ComposedBackend
   /// [staleAfter] is how old a note or a staged object must be before this backend
   /// takes it for one that nobody is working on. Zero, the default, is right when one
   /// process owns the stores (a phone, a desktop): at open, everything left over is
-  /// dead, a rebuild's lease included. Where another tab may be in the middle of a
-  /// write, give it a minute; a rebuild another tab holds is then left to it until its
+  /// dead, a repair's lease included. Where another tab may be in the middle of a
+  /// write, give it a minute; a repair another tab holds is then left to it until its
   /// lease runs out.
   ///
-  /// **A rebuild, when the database is new.** If the partition's records were never
+  /// **A repair, when the database is new.** If the partition's records were never
   /// checked against its files in this database (it was lost and made again), a
-  /// rebuild starts **in the background**: `open` does not wait for it, and the backend
+  /// repair starts **in the background**: `open` does not wait for it, and the backend
   /// is usable at once, because a lookup of an object whose record is not back yet
-  /// finds its file and makes the record there and then. The rebuild works in short
+  /// finds its file and makes the record there and then. The repair works in short
   /// pages (a lookup made meanwhile waits about a hundredth of a second), with
-  /// [rebuildPause] between them if the application wants it slower still, remembers
-  /// how far it got, and takes up from there the next time the application runs. [rebuilt] completes when it is done, and
-  /// [onRebuilt] is told.
+  /// [repairPause] between them if the application wants it slower still, remembers
+  /// how far it got, and takes up from there the next time the application runs. [repaired] completes when it is done, and
+  /// [onRepaired] is told.
   ///
   /// **A look for files removed from outside, when it is not.** With [checkOnOpen], the
   /// default, `open` makes the same checks as each timed pass ([reconcile]): the
@@ -108,12 +108,12 @@ class ComposedBackend
     required JournaledMetadataStore metadata,
     String keyPrefix = '',
     Duration staleAfter = Duration.zero,
-    Duration rebuildPause = Duration.zero,
+    Duration repairPause = Duration.zero,
     bool checkOnOpen = true,
     DateTime Function()? now,
     void Function(Object error, StackTrace stackTrace)? onError,
     void Function(String key)? onLost,
-    void Function(RebuildReport report)? onRebuilt,
+    void Function(RepairReport report)? onRepaired,
   }) async {
     final backend = ComposedBackend._(
       partition: partition,
@@ -121,15 +121,15 @@ class ComposedBackend
       metadata: metadata,
       keyPrefix: keyPrefix,
       staleAfter: staleAfter,
-      rebuildPause: rebuildPause,
+      repairPause: repairPause,
       now: now ?? DateTime.now,
       onError: onError,
       onLost: onLost,
-      onRebuilt: onRebuilt,
+      onRepaired: onRepaired,
     );
     await backend.recover(olderThan: staleAfter);
-    if (!(await metadata.rebuildState(partition)).done) {
-      backend._startRebuild();
+    if (!(await metadata.repairState(partition)).done) {
+      backend._startRepair();
     } else if (checkOnOpen) {
       await backend._checkOldest();
       backend._checking = backend._checkInTurn();
@@ -146,73 +146,73 @@ class ComposedBackend
   final DataStore _data;
   final JournaledMetadataStore _metadata;
   final Duration _staleAfter;
-  final Duration _rebuildPause;
+  final Duration _repairPause;
   final DateTime Function() _now;
   final void Function(Object error, StackTrace stackTrace)? _onError;
   final void Function(String key)? _onLost;
-  final void Function(RebuildReport report)? _onRebuilt;
+  final void Function(RepairReport report)? _onRepaired;
 
-  // ── A rebuild in the background ────────────────────────────────────────────
+  // ── A repair in the background ────────────────────────────────────────────
 
   /// Whether the partition's records are still being brought back: a lookup that
   /// finds none looks for the file.
-  bool _rebuildPending = false;
-  Future<RebuildReport?>? _rebuilding;
+  bool _repairPending = false;
+  Future<RepairReport?>? _repairing;
 
-  /// When another connection holds the rebuild: the time to look again.
-  Timer? _rebuildRetry;
+  /// When another connection holds the repair: the time to look again.
+  Timer? _repairRetry;
 
-  /// Completes when the rebuild that is running here has finished, with what the whole
-  /// rebuild did; at once, with null, when none is running here. A rebuild that fails,
+  /// Completes when the repair that is running here has finished, with what the whole
+  /// repair did; at once, with null, when none is running here. A repair that fails,
   /// is stopped by [dispose], or is run by another connection, completes with null,
   /// and is taken up again later.
-  Future<RebuildReport?> get rebuilt => _rebuilding ?? Future.value();
+  Future<RepairReport?> get repaired => _repairing ?? Future.value();
 
-  /// How many times one start of the rebuild begins again after being marked needed
+  /// How many times one start of the repair begins again after being marked needed
   /// while it ran, before it leaves the rest to the next pass.
-  static const int _rebuildRestarts = 3;
+  static const int _repairRestarts = 3;
 
-  /// Starts the partition's rebuild, or does nothing when it is running here.
-  void _startRebuild() {
-    if (_rebuilding != null || isDisposed) return;
-    _rebuildRetry?.cancel();
-    _rebuildRetry = null;
-    _rebuildPending = true;
-    _rebuilding = () async {
+  /// Starts the partition's repair, or does nothing when it is running here.
+  void _startRepair() {
+    if (_repairing != null || isDisposed) return;
+    _repairRetry?.cancel();
+    _repairRetry = null;
+    _repairPending = true;
+    _repairing = () async {
       try {
-        for (var run = 0; run <= _rebuildRestarts && !isDisposed; run++) {
+        for (var run = 0; run <= _repairRestarts && !isDisposed; run++) {
           // Pending now, so the listing is taken after it became so: whatever the
-          // cache changes from here on is noted, and left alone by the rebuild.
+          // cache changes from here on is noted, and left alone by the repair.
           // With no grace, one process owns the stores (see open): a lease left
           // from before is a dead process's, and is taken.
           //
           // Edge case E16 (docs/DESIGN.md, section 12): without this, a relaunch after
-          // a crash in the middle of a rebuild waited for the dead process's lease to
+          // a crash in the middle of a repair waited for the dead process's lease to
           // run out (30 s) before it went on. Found by the kill test; guarded by "an
-          // open where one process owns the stores takes up a rebuild whose runner was
+          // open where one process owns the stores takes up a repair whose runner was
           // killed, without waiting for its lease".
           final takeOver = _staleAfter == Duration.zero;
-          var state = await _metadata.rebuildState(partition);
+          var state = await _metadata.repairState(partition);
           if (!state.done && (takeOver || !state.heldElsewhere)) {
-            await _metadata.rebuild(
+            await _metadata.repair(
               partition,
               _listing(),
-              pause: _rebuildPause,
+              pause: _repairPause,
               takeOver: takeOver,
               stop: () => isDisposed,
             );
-            state = await _metadata.rebuildState(partition);
+            state = await _metadata.repairState(partition);
           }
           if (state.done) {
-            _rebuildPending = false;
-            _onRebuilt?.call(state.soFar);
+            _repairPending = false;
+            _onRepaired?.call(state.soFar);
             return state.soFar;
           }
           if (isDisposed) return null;
           if (state.heldElsewhere) {
             // Another tab or process runs it (edge case E15). Look again once its lease
             // could have run out: it may have finished, or died.
-            _rebuildRetry = Timer(rebuildLease, _startRebuild);
+            _repairRetry = Timer(repairLease, _startRepair);
             return null;
           }
           // Marked needed again while it ran (edge case E14): again, with a new
@@ -224,20 +224,20 @@ class ComposedBackend
         _onError?.call(error, stackTrace);
         return null;
       } finally {
-        _rebuilding = null;
+        _repairing = null;
       }
     }();
   }
 
   /// The files of the partition, in the order of the keys (the order the records are
   /// read in), **listed when the stream is listened to**: the store listens once it has
-  /// taken the rebuild, so the listing is from after the rebuild it is for was marked,
+  /// taken the repair, so the listing is from after the repair it is for was marked,
   /// and a mark that comes later is seen at the next page.
   ///
-  /// Edge case E14 (docs/DESIGN.md, section 12): listed before the rebuild was taken, a
+  /// Edge case E14 (docs/DESIGN.md, section 12): listed before the repair was taken, a
   /// mark landing in between let the run take the new generation with a listing from
   /// before it, and a file deleted in that moment came back as a record with no file.
-  /// Found by a test; guarded by "a listing is taken after the rebuild it is for is
+  /// Found by a test; guarded by "a listing is taken after the repair it is for is
   /// taken, so a mark that comes between is never missed".
   Stream<DataEntry> _listing() async* {
     final files = await _data.list('')
@@ -666,11 +666,11 @@ class ComposedBackend
   Future<ObjectInfo?> head(String key) async {
     checkNotDisposed();
     final info = await _metadata.get(partition, key);
-    if (info != null || !_rebuildPending) return info;
-    // No record, and the rebuild has not finished: the record may be one that was
+    if (info != null || !_repairPending) return info;
+    // No record, and the repair has not finished: the record may be one that was
     // lost with the database. If the file is there, its record is made now, and the
     // caller is not told that an object it has is missing. Edge case E18 (docs/DESIGN.md,
-    // section 12); guarded by "an object looked up before the rebuild reaches it is
+    // section 12); guarded by "an object looked up before the repair reaches it is
     // found, and its record made there and then".
     final file = await _data.stat(key);
     if (file == null) return null;
@@ -710,15 +710,15 @@ class ComposedBackend
     return _metadata.patch(partition, key, changes);
   }
 
-  /// While the rebuild is pending, makes the record of [key] now if its file is there
+  /// While the repair is pending, makes the record of [key] now if its file is there
   /// and its record is not back yet, for an operation that changes the record.
   ///
   /// Edge case E18 (docs/DESIGN.md, section 12): without it, a metadata change of an
-  /// object the rebuild had not reached failed as not found. Found by the scenario
-  /// tests' model; guarded by "while a lost database is rebuilt, a delete of an object
+  /// object the repair had not reached failed as not found. Found by the scenario
+  /// tests' model; guarded by "while a lost database is repaired, a delete of an object
   /// whose record is not back yet stays deleted".
   Future<void> _bringBack(String key) async {
-    if (_rebuildPending) await head(key);
+    if (_repairPending) await head(key);
   }
 
   // ── Delete and copy ────────────────────────────────────────────────────────
@@ -743,7 +743,7 @@ class ComposedBackend
   Future<void> copy(String sourceKey, String destKey) async {
     checkNotDisposed();
     validateKey(destKey);
-    // A lookup, which finds the source while the rebuild has not brought its record
+    // A lookup, which finds the source while the repair has not brought its record
     // back yet (edge case E18: a copy of such an object failed as not found).
     final info = await head(sourceKey);
     if (info == null) throw FileNotFoundError(sourceKey);
@@ -776,11 +776,11 @@ class ComposedBackend
     _listeners.clear();
     _clearTimer?.cancel();
     _clearTimer = null;
-    _rebuildRetry?.cancel();
-    _rebuildRetry = null;
+    _repairRetry?.cancel();
+    _repairRetry = null;
     await _checking;
-    // A rebuild stops at its next page, and has written down where.
-    await _rebuilding;
+    // A repair stops at its next page, and has written down where.
+    await _repairing;
     await _queue;
     await _clearSettled();
   }
@@ -869,7 +869,7 @@ class ComposedBackend
   //   however many there are and however short the sessions.
   //
   // A few files gone are dropped one by one. Many gone means a purge, and the partition
-  // is rebuilt (a walk of every file and record, which is what finds the rest).
+  // is repaired (a walk of every file and record, which is what finds the rest).
 
   /// How many of the oldest records [open] and [reconcile] look at for a purge. At the
   /// open as well as on a timer: edge case E30 (docs/DESIGN.md, section 12), the OS
@@ -886,7 +886,7 @@ class ComposedBackend
   /// Edge case E31 (docs/DESIGN.md, section 12): a sample of the oldest alone almost
   /// never sees files removed here and there in a large partition. Raised by the owner;
   /// guarded by "files removed from outside here and there are found in turn, and
-  /// dropped without a rebuild".
+  /// dropped without a repair".
   static const int rollingSample = 256;
 
   /// The most records a look in turn takes (about 80 ms here).
@@ -902,7 +902,7 @@ class ComposedBackend
   /// the records in sync, so there is nothing to compare; this does what only time
   /// reveals. It finishes what a process that died (another tab) left owed for more
   /// than a minute, looks for files removed from outside ([_checkOldest],
-  /// [_checkInTurn]), and takes up a rebuild that was cut short or failed.
+  /// [_checkInTurn]), and takes up a repair that was cut short or failed.
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
@@ -913,13 +913,13 @@ class ComposedBackend
     await _checkOldest();
     await _checkInTurn();
     // Taken up here too when an earlier run was cut short or failed.
-    final state = await _metadata.rebuildState(partition);
-    if (!state.done) _startRebuild();
+    final state = await _metadata.repairState(partition);
+    if (!state.done) _startRepair();
   }
 
   /// Looks at the [reconcileSample] oldest records for a file that is gone. If one is,
   /// its record is dropped, and, since a purge of a cache folder rarely takes one file,
-  /// the partition is rebuilt. Never throws: what fails is told to `onError`, and the
+  /// the partition is repaired. Never throws: what fails is told to `onError`, and the
   /// next look tries again.
   Future<void> _checkOldest() async {
     try {
@@ -928,7 +928,7 @@ class ComposedBackend
         order: EvictionOrder.oldestWritten,
         limit: reconcileSample,
       );
-      if (await _dropLost(oldest) > 0) await _rebuildAfterLoss();
+      if (await _dropLost(oldest) > 0) await _repairAfterLoss();
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
     }
@@ -937,14 +937,14 @@ class ComposedBackend
   /// Looks at the next records in turn (a fiftieth of the partition, between
   /// [rollingSample] and [rollingSampleMost]) for a file that is gone, and drops the
   /// record of each. When more than one in sixteen is gone, files went in bulk, and the
-  /// partition is rebuilt. Never throws.
+  /// partition is repaired. Never throws.
   Future<void> _checkInTurn() async {
     try {
       final records = await _metadata.count(partition);
       final take = (records ~/ 50).clamp(rollingSample, rollingSampleMost);
       final next = await _metadata.nextToCheck(partition, take);
       final lost = await _dropLost(next);
-      if (lost > 0 && lost * 16 > next.length) await _rebuildAfterLoss();
+      if (lost > 0 && lost * 16 > next.length) await _repairAfterLoss();
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
     }
@@ -963,12 +963,12 @@ class ComposedBackend
     return lost;
   }
 
-  /// Marks the partition for a rebuild, before the listing is taken (see
-  /// `markRebuildNeeded`), and starts it in the background ([rebuilt]).
-  Future<void> _rebuildAfterLoss() async {
+  /// Marks the partition for a repair, before the listing is taken (see
+  /// `markRepairNeeded`), and starts it in the background ([repaired]).
+  Future<void> _repairAfterLoss() async {
     if (isDisposed) return;
-    await _metadata.markRebuildNeeded(partition);
-    _startRebuild();
+    await _metadata.markRepairNeeded(partition);
+    _startRepair();
   }
 
   @override

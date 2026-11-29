@@ -48,7 +48,7 @@ class JournalEntry {
   final ObjectInfo info;
 
   /// The id of the staged object this record was committed for, or null when its
-  /// bytes were already at the key (a record made by a rebuild). After the promotion
+  /// bytes were already at the key (a record made by a repair). After the promotion
   /// the id stays, and names nothing that is staged any more.
   final String? staged;
 }
@@ -83,7 +83,7 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// Removes the record of [key] in [partition], if there is one, takes its size off
   /// the total, and notes that the key's file is owed. One transaction. Returns the
   /// note's id. The note is written even with no record: a file may be at the key with
-  /// none (put there from outside, or one whose record a rebuild has not brought back
+  /// none (put there from outside, or one whose record a repair has not brought back
   /// yet), and after a delete nothing is at the key.
   Future<int> removeLogged(String partition, String key);
 
@@ -143,69 +143,69 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   Future<void> clearOperations(Iterable<int> ids);
 
   /// Brings the records of [partition] in sync with its files, [dataListing], which
-  /// must be **in the order of the keys** and **taken after the rebuild became
-  /// pending** (the database is new, or [markRebuildNeeded] was called). It changes only
-  /// what differs, and leaves alone every key the cache changed while the rebuild was
+  /// must be **in the order of the keys** and **taken after the repair became
+  /// pending** (the database is new, or [markRepairNeeded] was called). It changes only
+  /// what differs, and leaves alone every key the cache changed while the repair was
   /// pending and every key with a file operation owed: the journal keeps those in sync,
   /// and the listing may be older than they are. In pages that write at most [pageSize]
   /// records, each its own transaction, with [pause] between them; how far it got is
-  /// written down with each page, so a rebuild that is cut short takes up where it
+  /// written down with each page, so a repair that is cut short takes up where it
   /// stopped the next time. [stop], asked between pages, ends this run early. A
   /// partition that is in sync is left as it is. One runner at a time, across every
   /// connection to the database; with [takeOver], a lease another runner left is taken
   /// all the same, for a caller that knows no other runner is alive (one process owns
-  /// the database, and the last one was killed). The report is of the whole rebuild,
+  /// the database, and the last one was killed). The report is of the whole repair,
   /// every run of it.
   @override
-  Future<RebuildReport> rebuild(
+  Future<RepairReport> repair(
     String partition,
     Stream<DataEntry> dataListing, {
     Duration pause,
     int pageSize,
     bool takeOver,
     bool Function()? stop,
-    void Function(RebuildState state)? onProgress,
+    void Function(RepairState state)? onProgress,
   });
 
-  /// Where the rebuild of [partition] stands in this database. A partition that was
-  /// never rebuilt here is pending from the start: that is what a database that was
+  /// Where the repair of [partition] stands in this database. A partition that was
+  /// never repaired here is pending from the start: that is what a database that was
   /// lost and made again looks like.
-  Future<RebuildState> rebuildState(String partition);
+  Future<RepairState> repairState(String partition);
 
   /// Says that the records of [partition] may no longer match its files (some were
-  /// removed from outside), so that its next rebuild starts from the beginning. From
-  /// then until the rebuild is done, the store notes every key the cache changes. Call
-  /// it before the listing for the rebuild is taken.
-  Future<void> markRebuildNeeded(String partition);
+  /// removed from outside), so that its next repair starts from the beginning. From
+  /// then until the repair is done, the store notes every key the cache changes. Call
+  /// it before the listing for the repair is taken.
+  Future<void> markRepairNeeded(String partition);
 
   /// The next [limit] records of [partition] after where the last call stopped, in the
   /// order of the keys, going round to the first after the last; and moves that place
   /// on, in the same transaction. For a look at every record's file in turn, however
-  /// many there are and however short the sessions. None while the partition's rebuild
-  /// is pending (the rebuild looks at every one).
+  /// many there are and however short the sessions. None while the partition's repair
+  /// is pending (the repair looks at every one).
   Future<List<ObjectInfo>> nextToCheck(String partition, int limit);
 
   /// The number of records in [partition], from its totals row (one read).
   Future<int> count(String partition);
 
-  /// Makes a record for the file [file] of [partition], if it has none, its rebuild is
+  /// Makes a record for the file [file] of [partition], if it has none, its repair is
   /// pending, and the cache has not changed the key since (nor owes it a file
   /// operation), taking from the latest snapshot what the bytes do not say. Returns
-  /// whether it did. For a lookup that arrives before a rebuild has reached the key:
+  /// whether it did. For a lookup that arrives before a repair has reached the key:
   /// the object is there, and only its record was lost. [file] must have been looked at
-  /// after the rebuild became pending.
+  /// after the repair became pending.
   Future<bool> adopt(String partition, DataEntry file);
 }
 
-/// How long a rebuild's runner holds the partition after its last page: another
-/// connection to the database (a tab, a process) takes the rebuild over only once this
+/// How long a repair's runner holds the partition after its last page: another
+/// connection to the database (a tab, a process) takes the repair over only once this
 /// has passed with no page written, which is what a runner that was killed leaves.
-const Duration rebuildLease = Duration(seconds: 30);
+const Duration repairLease = Duration(seconds: 30);
 
-/// Where a partition's rebuild stands.
-class RebuildState {
+/// Where a partition's repair stands.
+class RepairState {
   /// A state.
-  const RebuildState({
+  const RepairState({
     required this.done,
     this.cursor,
     this.heldElsewhere = false,
@@ -216,19 +216,19 @@ class RebuildState {
   /// since this database was made (or since they were last said to need it).
   final bool done;
 
-  /// The last key a rebuild that is not [done] has dealt with, in the order of the
+  /// The last key a repair that is not [done] has dealt with, in the order of the
   /// keys, or null when it has not begun. The next run takes up after it.
   final String? cursor;
 
   /// Whether another connection to the database (another tab, another process) is
-  /// running the rebuild: it wrote a page less than a lease ago.
+  /// running the repair: it wrote a page less than a lease ago.
   final bool heldElsewhere;
 
-  /// What the rebuild has done so far, over every run of it.
-  final RebuildReport soFar;
+  /// What the repair has done so far, over every run of it.
+  final RepairReport soFar;
 
   @override
   String toString() =>
-      'RebuildState(done: $done, cursor: $cursor, '
+      'RepairState(done: $done, cursor: $cursor, '
       '${heldElsewhere ? 'held elsewhere, ' : ''}$soFar)';
 }

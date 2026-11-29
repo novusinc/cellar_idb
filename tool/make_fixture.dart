@@ -57,7 +57,7 @@ Future<void> main(List<String> args) async {
       for (final info in await store.list(partition, ''))
         DataEntry(key: info.key, size: info.size, modified: info.lastModified),
     ]..sort((a, b) => a.key.compareTo(b.key));
-    await store.rebuild(partition, Stream.fromIterable(files));
+    await store.repair(partition, Stream.fromIterable(files));
   }
   final records = <Map<String, Object?>>[];
   for (final partition in ['files', 'previews']) {

@@ -10,6 +10,6 @@ export 'src/journal.dart'
         JournalEntry,
         JournaledMetadataStore,
         OwedOperation,
-        RebuildState,
-        rebuildLease;
+        RepairState,
+        repairLease;
 export 'src/snapshot_lookup.dart' show SnapshotLookup, SnapshotRecord;

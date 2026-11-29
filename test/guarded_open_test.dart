@@ -122,7 +122,7 @@ void main() {
       o.events.map((e) => e.kind).toSet();
 
   group('the first open and the next', () {
-    test('a new database is made, and the caller is told to rebuild', () async {
+    test('a new database is made, and the caller is told to repair', () async {
       final opened = await open();
       expect(opened.isNew, isTrue);
       expect(kinds(opened), {MetadataOpenEventKind.created});
@@ -335,7 +335,7 @@ void main() {
 
   group('the consistency check', () {
     test(
-      'a total that is wrong marks every partition for a rebuild, which puts it right',
+      'a total that is wrong marks every partition for a repair, which puts it right',
       () async {
         List<DataEntry> files() => [
           for (var i = 0; i < 3; i++)
@@ -345,11 +345,11 @@ void main() {
               modified: DateTime.utc(2026, 11, 29),
             ),
         ];
-        // A database in use: its partition has been rebuilt once.
+        // A database in use: its partition has been repaired once.
         var opened = await open();
         await seed(opened);
-        await opened.store.rebuild('files', Stream.fromIterable(files()));
-        expect((await opened.store.rebuildState('files')).done, isTrue);
+        await opened.store.repair('files', Stream.fromIterable(files()));
+        expect((await opened.store.repairState('files')).done, isTrue);
         await opened.store.close();
         // A total that does not match the records, as damage could leave.
         final idb = await getIdbFactorySqflite(databaseFactoryFfi).open(path);
@@ -368,9 +368,9 @@ void main() {
           kinds(opened),
           contains(MetadataOpenEventKind.consistencyCheckFailed),
         );
-        expect((await opened.store.rebuildState('files')).done, isFalse);
+        expect((await opened.store.repairState('files')).done, isFalse);
         clock = clock.add(const Duration(hours: 1));
-        await opened.store.rebuild('files', Stream.fromIterable(files()));
+        await opened.store.repair('files', Stream.fromIterable(files()));
         expect(await opened.store.check(), isEmpty);
         expect(await opened.store.totalBytes(partition: 'files'), 21);
         expect(await opened.store.count('files'), 3);

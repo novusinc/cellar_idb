@@ -111,8 +111,9 @@ void main() {
           expect((await opened.store.owedOperations('files')).single.id, note);
           await opened.store.clearOperations([note]);
           expect(await opened.store.removeLogged('files', 'new'), isNotNull);
-          // And it knows where its rebuilds stand.
-          expect((await opened.store.rebuildState('files')).done, isTrue);
+          // Version 1 kept where its repairs stood under another name, which the
+          // upgrade drops: each partition is pending, and checked once.
+          expect((await opened.store.repairState('files')).done, isFalse);
           expect(await opened.store.check(), isEmpty);
         },
       );
