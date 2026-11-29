@@ -97,6 +97,15 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// it names (null when it names none).
   Future<Map<String, String?>> stagedUnder(String partition, String prefix);
 
+  /// Which records of [partition] name one of the staged objects [staged]: for each
+  /// that is named, the key of the record that names it. For staged bytes found with
+  /// no note: a record may name them all the same (a rename that a power cut undid
+  /// after its note was cleared), and then they are owed to that key, not rubbish.
+  Future<Map<String, String>> keysNamingStaged(
+    String partition,
+    Set<String> staged,
+  );
+
   /// Replaces the content type and the caller's metadata of [key], and nothing else:
   /// its size, times, use and the staged object it names stay. Throws
   /// `FileNotFoundError` when there is no such record.

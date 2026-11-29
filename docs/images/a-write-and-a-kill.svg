@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 588" width="900" height="588" role="img" aria-labelledby="title desc">
+  <title id="title">A write stages its bytes, commits a record and a note in one transaction, then renames the bytes into place; a kill at any point is finished by the next open</title>
+  <desc id="desc">A write has four steps. One: the bytes are staged in the data store, whole and flushed, at no key. Two: one database transaction writes the record, the partition's total and a note that the key's file is owed. Three: the staged bytes are renamed over the key. Four: the note is cleared a moment later, many at once. If the process is killed between one and two, staged bytes are left that no record names, and the next open discards them. If it is killed between two and three, the record and the note are written and the bytes are still staged, and the next open reads the note and promotes them. If it is killed between three and four, everything is in place but the note, and the next open reads it, finds nothing staged and clears it. A delete is the same without the first step: one transaction removes the record and writes the note, then the file is deleted, then the note is cleared. A note names a place and not an action, so repeating one changes nothing.</desc>
+  <style>
+svg{--bg:#ffffff;--frame:#d0d7de;--ink:#1f2328;--muted:#59636e;--line:#818b98;
+--panel:#f6f8fa;--border:#d0d7de;
+--dev-fill:#edf8f0;--dev-stroke:#2da44e;--dev-ink:#116329;
+--nov-fill:#eef4ff;--nov-stroke:#3b72d9;--nov-ink:#0b4fbf;
+--warn-fill:#fff8e5;--warn-stroke:#bf8700;--warn-ink:#7d4e00;
+--acc-fill:#f5f0ff;--acc-stroke:#8250df;--acc-ink:#6639ba;
+--no:#cf222e;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#0d1117;--frame:#30363d;--ink:#e6edf3;--muted:#9198a1;--line:#768390;
+--panel:#161b22;--border:#3d444d;
+--dev-fill:#0d2618;--dev-stroke:#3fb950;--dev-ink:#56d364;
+--nov-fill:#0c1d38;--nov-stroke:#4c8ff0;--nov-ink:#79b8ff;
+--warn-fill:#2a1f06;--warn-stroke:#d29922;--warn-ink:#e3b341;
+--acc-fill:#1e1636;--acc-stroke:#a371f7;--acc-ink:#c297ff;
+--no:#f85149}}
+.bg{fill:var(--bg);stroke:var(--frame)}
+.panel{fill:var(--panel);stroke:var(--border)}
+.dev{fill:var(--dev-fill);stroke:var(--dev-stroke)}
+.nov{fill:var(--nov-fill);stroke:var(--nov-stroke)}
+.warn{fill:var(--warn-fill);stroke:var(--warn-stroke)}
+.acc{fill:var(--acc-fill);stroke:var(--acc-stroke)}
+.wrap-dev{fill:none;stroke:var(--dev-stroke)}
+.wrap-nov{fill:none;stroke:var(--nov-stroke)}
+.wrap-warn{fill:none;stroke:var(--warn-stroke)}
+.ln{fill:none;stroke:var(--line);stroke-width:1.5}
+.ln-dev{fill:none;stroke:var(--dev-stroke);stroke-width:1.75}
+.ln-nov{fill:none;stroke:var(--nov-stroke);stroke-width:1.75}
+.ln-warn{fill:none;stroke:var(--warn-stroke);stroke-width:1.75}
+.ln-no{fill:none;stroke:var(--no);stroke-width:2}
+.dash{stroke-dasharray:5 4}
+.ah{fill:var(--line)}.ah-dev{fill:var(--dev-stroke)}.ah-nov{fill:var(--nov-stroke)}.ah-warn{fill:var(--warn-stroke)}
+text{fill:var(--ink)}
+.h{font-size:15px;font-weight:700}
+.b{font-size:13px;font-weight:600}
+.s{font-size:12px;fill:var(--muted)}
+.l{font-size:11.5px;fill:var(--muted)}
+.cap{font-size:11px;font-weight:700;letter-spacing:.06em;fill:var(--muted)}
+.ink-dev{fill:var(--dev-ink)}.ink-nov{fill:var(--nov-ink)}.ink-warn{fill:var(--warn-ink)}.ink-acc{fill:var(--acc-ink)}.ink-no{fill:var(--no)}
+.fill-dev{fill:var(--dev-stroke)}.fill-acc{fill:var(--acc-stroke)}.fill-nov{fill:var(--nov-stroke)}.fill-warn{fill:var(--warn-stroke)}.fill-track{fill:var(--border)}
+</style>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker><marker id="a-dev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-dev"/></marker><marker id="a-nov" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-nov"/></marker><marker id="a-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-warn"/></marker></defs>
+  <rect x="0.5" y="0.5" width="899" height="587" rx="12" class="bg"/>
+
+  <text x="24" y="44" class="h">A write</text>
+  <text x="96" y="44" class="s">the bytes first, where nothing can see them; then one transaction; then the file</text>
+
+  <rect x="24" y="64" width="186" height="78" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="38" y="86" class="cap">1 · DATA STORE</text>
+  <text x="38" y="107" class="b">Stage the bytes</text>
+  <text x="38" y="126" class="s">whole, flushed, at no key</text>
+
+  <rect x="246" y="64" width="186" height="78" rx="8" class="warn" stroke-width="1.25"/>
+  <text x="260" y="86" class="cap">2 · DATABASE</text>
+  <text x="260" y="107" class="b">One transaction</text>
+  <text x="260" y="126" class="s">record + total + note</text>
+
+  <rect x="468" y="64" width="186" height="78" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="482" y="86" class="cap">3 · DATA STORE</text>
+  <text x="482" y="107" class="b">Promote</text>
+  <text x="482" y="126" class="s">one rename over the key</text>
+
+  <rect x="690" y="64" width="186" height="78" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="704" y="86" class="cap">4 · DATABASE</text>
+  <text x="704" y="107" class="b">Clear the note</text>
+  <text x="704" y="126" class="s">a moment later, many at once</text>
+
+  <path d="M210,103 H244" class="ln" marker-end="url(#a)"/>
+  <text x="227" y="96" class="l" text-anchor="middle">then</text>
+  <path d="M432,103 H466" class="ln" marker-end="url(#a)"/>
+  <text x="449" y="96" class="l" text-anchor="middle">then</text>
+  <path d="M654,103 H688" class="ln" marker-end="url(#a)"/>
+  <text x="671" y="96" class="l" text-anchor="middle">then</text>
+
+  <!-- kills -->
+  <path d="M228,112 V150" class="ln-no dash"/>
+  <path d="M450,112 V150" class="ln-no dash"/>
+  <path d="M672,112 V150" class="ln-no dash"/>
+  <text x="228" y="166" class="l ink-no" text-anchor="middle">killed here</text>
+  <text x="450" y="166" class="l ink-no" text-anchor="middle">killed here</text>
+  <text x="672" y="166" class="l ink-no" text-anchor="middle">killed here</text>
+
+  <text x="24" y="188" class="cap">WHAT IS LEFT</text>
+
+  <rect x="118" y="202" width="220" height="64" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="228" y="225" class="b" text-anchor="middle">Staged bytes, no record</text>
+  <text x="228" y="246" class="s" text-anchor="middle">nothing names them: not an object</text>
+  <rect x="340" y="202" width="220" height="64" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="450" y="225" class="b" text-anchor="middle">Record and note, bytes staged</text>
+  <text x="450" y="246" class="s" text-anchor="middle">the key holds the old file, or none</text>
+  <rect x="562" y="202" width="220" height="64" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="672" y="225" class="b" text-anchor="middle">All in place but the note</text>
+  <text x="672" y="246" class="s" text-anchor="middle">file and record already agree</text>
+
+  <path d="M228,266 V300" class="ln-dev" marker-end="url(#a-dev)"/>
+  <text x="236" y="288" class="l">next open</text>
+  <path d="M450,266 V300" class="ln-dev" marker-end="url(#a-dev)"/>
+  <text x="458" y="288" class="l">next open</text>
+  <path d="M672,266 V300" class="ln-dev" marker-end="url(#a-dev)"/>
+  <text x="680" y="288" class="l">next open</text>
+
+  <text x="24" y="338" class="cap">WHAT THE</text>
+  <text x="24" y="353" class="cap">NEXT OPEN</text>
+  <text x="24" y="368" class="cap">DOES</text>
+  <rect x="118" y="302" width="220" height="64" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="228" y="325" class="b" text-anchor="middle">Discards them</text>
+  <text x="228" y="346" class="s" text-anchor="middle">the write never happened</text>
+  <rect x="340" y="302" width="220" height="64" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="450" y="325" class="b" text-anchor="middle">Reads the note, promotes</text>
+  <text x="450" y="346" class="s" text-anchor="middle">the write is finished</text>
+  <rect x="562" y="302" width="220" height="64" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="672" y="325" class="b" text-anchor="middle">Reads the note, clears it</text>
+  <text x="672" y="346" class="s" text-anchor="middle">nothing is staged: nothing to do</text>
+
+  <!-- a delete -->
+  <text x="24" y="412" class="h">A delete</text>
+  <text x="104" y="412" class="s">the same, without step 1</text>
+
+  <rect x="24" y="428" width="262" height="60" rx="8" class="warn" stroke-width="1.25"/>
+  <text x="38" y="452" class="b">One transaction</text>
+  <text x="38" y="471" class="s">remove the record + total + note</text>
+  <rect x="330" y="428" width="240" height="60" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="344" y="452" class="b">Delete the file</text>
+  <text x="344" y="471" class="s">killed before it: the next open does it</text>
+  <rect x="614" y="428" width="262" height="60" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="628" y="452" class="b">Clear the note</text>
+  <text x="628" y="471" class="s">a moment later</text>
+  <path d="M286,458 H328" class="ln" marker-end="url(#a)"/>
+  <text x="307" y="451" class="l" text-anchor="middle">then</text>
+  <path d="M570,458 H612" class="ln" marker-end="url(#a)"/>
+  <text x="591" y="451" class="l" text-anchor="middle">then</text>
+
+  <rect x="24" y="512" width="852" height="52" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="40" y="534" class="b">A note names a place, not an action:</text>
+  <text x="276" y="534" class="s">"make the file at this key match its record, as the record is now".</text>
+  <text x="40" y="552" class="s">So doing one twice, or late, after later writes to the same key, changes nothing that is already right.</text>
+
+</svg>

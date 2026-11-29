@@ -470,6 +470,29 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   }
 
   @override
+  Future<Map<String, String>> keysNamingStaged(
+    String partition,
+    Set<String> staged,
+  ) async {
+    final named = <String, String>{};
+    if (staged.isEmpty) return named;
+    // No index serves this, and it is asked only when staged bytes were left with no
+    // note, which a kill in the middle of a write does: one walk of the records.
+    final records = _RecordPages(this, partition, null, rebuildKeysPerPage);
+    for (
+      var record = await records.next();
+      record != null && named.length < staged.length;
+      record = await records.next()
+    ) {
+      final id = record['staged'];
+      if (id is String && staged.contains(id)) {
+        named[id] = record['key']! as String;
+      }
+    }
+    return named;
+  }
+
+  @override
   Future<void> replaceMetadata(
     String partition,
     String key, {

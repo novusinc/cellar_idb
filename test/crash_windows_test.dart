@@ -243,6 +243,34 @@ void main() {
       },
     );
 
+    test(
+      'a power cut that undid a rename after its note was cleared: the staged bytes are put in place, not thrown away',
+      () async {
+        // What such a power cut leaves: the record names the new bytes, the note is
+        // gone, the bytes are back in the staged folder and the key holds the old ones.
+        await dying.write('k', bytes(10, 1));
+        await dying.write('other', bytes(5, 5));
+        await dying.flush();
+        final staged = await faulty.stageBytes(bytes(20, 2));
+        final note = await metadata.commitStaged(
+          'files',
+          ObjectInfo(key: 'k', size: 20, lastModified: staged.modified),
+          staged: staged.id,
+        );
+        await metadata.clearOperations([note]);
+        faulty.dead = true;
+        expect(await disk().read('k'), bytes(10, 1));
+        expect(await metadata.owedOperations('files'), isEmpty);
+
+        final next = await reopen();
+
+        expect(await next.read('k'), bytes(20, 2));
+        expect(await next.read('other'), bytes(5, 5));
+        await next.dispose();
+        await expectInStep(disk(), metadata);
+      },
+    );
+
     test('an open with nothing left to finish changes nothing', () async {
       await dying.write('a', bytes(10, 1));
       await dying.write('b', bytes(20, 2));

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 580" width="900" height="580" role="img" aria-labelledby="title desc">
+  <title id="title">Bytes go to a data store and records to one database, which is also the journal of what the files owe it</title>
+  <desc id="desc">Cellar calls one ComposedBackend for each partition. The backend sends bytes to that partition's data store, a folder of files in which an object is one file at its key and new bytes wait in a folder named .cellar_staged until they are an object. It sends everything else to one database shared by every partition, which holds four object stores: records (one for each object, with four indexes), totals (the bytes and count of each partition), operations (the journal: notes of files that are owed a change) and rebuilds (how far each partition's rebuild got). A record, its total and its note are written in one transaction.</desc>
+  <style>
+svg{--bg:#ffffff;--frame:#d0d7de;--ink:#1f2328;--muted:#59636e;--line:#818b98;
+--panel:#f6f8fa;--border:#d0d7de;
+--dev-fill:#edf8f0;--dev-stroke:#2da44e;--dev-ink:#116329;
+--nov-fill:#eef4ff;--nov-stroke:#3b72d9;--nov-ink:#0b4fbf;
+--warn-fill:#fff8e5;--warn-stroke:#bf8700;--warn-ink:#7d4e00;
+--acc-fill:#f5f0ff;--acc-stroke:#8250df;--acc-ink:#6639ba;
+--no:#cf222e;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#0d1117;--frame:#30363d;--ink:#e6edf3;--muted:#9198a1;--line:#768390;
+--panel:#161b22;--border:#3d444d;
+--dev-fill:#0d2618;--dev-stroke:#3fb950;--dev-ink:#56d364;
+--nov-fill:#0c1d38;--nov-stroke:#4c8ff0;--nov-ink:#79b8ff;
+--warn-fill:#2a1f06;--warn-stroke:#d29922;--warn-ink:#e3b341;
+--acc-fill:#1e1636;--acc-stroke:#a371f7;--acc-ink:#c297ff;
+--no:#f85149}}
+.bg{fill:var(--bg);stroke:var(--frame)}
+.panel{fill:var(--panel);stroke:var(--border)}
+.dev{fill:var(--dev-fill);stroke:var(--dev-stroke)}
+.nov{fill:var(--nov-fill);stroke:var(--nov-stroke)}
+.warn{fill:var(--warn-fill);stroke:var(--warn-stroke)}
+.acc{fill:var(--acc-fill);stroke:var(--acc-stroke)}
+.wrap-dev{fill:none;stroke:var(--dev-stroke)}
+.wrap-nov{fill:none;stroke:var(--nov-stroke)}
+.wrap-warn{fill:none;stroke:var(--warn-stroke)}
+.ln{fill:none;stroke:var(--line);stroke-width:1.5}
+.ln-dev{fill:none;stroke:var(--dev-stroke);stroke-width:1.75}
+.ln-nov{fill:none;stroke:var(--nov-stroke);stroke-width:1.75}
+.ln-warn{fill:none;stroke:var(--warn-stroke);stroke-width:1.75}
+.ln-no{fill:none;stroke:var(--no);stroke-width:2}
+.dash{stroke-dasharray:5 4}
+.ah{fill:var(--line)}.ah-dev{fill:var(--dev-stroke)}.ah-nov{fill:var(--nov-stroke)}.ah-warn{fill:var(--warn-stroke)}
+text{fill:var(--ink)}
+.h{font-size:15px;font-weight:700}
+.b{font-size:13px;font-weight:600}
+.s{font-size:12px;fill:var(--muted)}
+.l{font-size:11.5px;fill:var(--muted)}
+.cap{font-size:11px;font-weight:700;letter-spacing:.06em;fill:var(--muted)}
+.ink-dev{fill:var(--dev-ink)}.ink-nov{fill:var(--nov-ink)}.ink-warn{fill:var(--warn-ink)}.ink-acc{fill:var(--acc-ink)}.ink-no{fill:var(--no)}
+.fill-dev{fill:var(--dev-stroke)}.fill-acc{fill:var(--acc-stroke)}.fill-nov{fill:var(--nov-stroke)}.fill-warn{fill:var(--warn-stroke)}.fill-track{fill:var(--border)}
+</style>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker><marker id="a-dev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-dev"/></marker><marker id="a-nov" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-nov"/></marker><marker id="a-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-warn"/></marker></defs>
+  <rect x="0.5" y="0.5" width="899" height="579" rx="12" class="bg"/>
+
+  <!-- cellar -->
+  <rect x="290" y="24" width="320" height="56" rx="8" class="panel" stroke-width="1.25"/>
+  <text x="450" y="47" class="b" text-anchor="middle">Cellar</text>
+  <text x="450" y="65" class="s" text-anchor="middle">the facade and the lifecycle: caps, eviction, expiry</text>
+
+  <path d="M450,80 V140" class="ln" marker-end="url(#a)"/>
+  <text x="462" y="106" class="l">the 13 backend methods</text>
+  <text x="462" y="121" class="l">how many bytes · which to evict first</text>
+
+  <!-- the backend, one per partition -->
+  <rect x="302" y="154" width="320" height="64" rx="8" class="dev" stroke-width="1.25" opacity="0.45"/>
+  <rect x="296" y="148" width="320" height="64" rx="8" class="dev" stroke-width="1.25" opacity="0.7"/>
+  <rect x="290" y="142" width="320" height="64" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="450" y="167" class="b" text-anchor="middle">ComposedBackend</text>
+  <text x="450" y="186" class="s" text-anchor="middle">one for each partition: files, previews, staging…</text>
+
+  <!-- left: bytes -->
+  <path d="M330,206 V262 H238 V292" class="ln-dev" marker-end="url(#a-dev)"/>
+  <text x="232" y="254" class="l" text-anchor="end">bytes: stage, promote,</text>
+  <text x="232" y="269" class="l" text-anchor="end">read, delete</text>
+
+  <rect x="24" y="294" width="400" height="232" rx="12" class="wrap-dev" stroke-width="1.5"/>
+  <text x="44" y="320" class="h">A data store: bytes only</text>
+  <text x="44" y="339" class="s">a folder for each partition (files, or the browser's OPFS)</text>
+  <rect x="44" y="356" width="360" height="66" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="60" y="380" class="b">Objects</text>
+  <text x="60" y="399" class="s">one file at its key, and nothing else beside it:</text>
+  <text x="60" y="414" class="s">user/u1/7f3a/9c21…</text>
+  <rect x="44" y="436" width="360" height="72" rx="8" class="warn" stroke-width="1.25"/>
+  <text x="60" y="460" class="b">.cellar_staged/</text>
+  <text x="60" y="479" class="s">bytes that are not an object yet: at no key,</text>
+  <text x="60" y="494" class="s">in no listing, until a record names them</text>
+
+  <!-- right: records -->
+  <path d="M570,206 V262 H666 V292" class="ln-warn" marker-end="url(#a-warn)"/>
+  <text x="672" y="254" class="l">one transaction:</text>
+  <text x="672" y="269" class="l">record + total + note</text>
+
+  <rect x="476" y="294" width="400" height="232" rx="12" class="wrap-dev" stroke-width="1.5"/>
+  <text x="496" y="320" class="h">One database for every partition</text>
+  <text x="496" y="339" class="s">IndexedDB in a browser, SQLite elsewhere (idb_shim)</text>
+  <rect x="496" y="356" width="360" height="34" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="512" y="378" class="b">records</text>
+  <text x="590" y="378" class="s">one for each object, four indexes</text>
+  <rect x="496" y="398" width="360" height="34" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="512" y="420" class="b">totals</text>
+  <text x="590" y="420" class="s">bytes and count of each partition</text>
+  <rect x="496" y="440" width="360" height="34" rx="8" class="warn" stroke-width="1.25"/>
+  <text x="512" y="462" class="b">operations</text>
+  <text x="590" y="462" class="s">the journal: files that are owed a change</text>
+  <rect x="496" y="482" width="360" height="34" rx="8" class="dev" stroke-width="1.25"/>
+  <text x="512" y="504" class="b">rebuilds</text>
+  <text x="590" y="504" class="s">how far each partition's rebuild got</text>
+
+  <text x="450" y="556" class="s" text-anchor="middle">Amber marks what makes the two halves agree: bytes wait as staged until one transaction has written their record and a note.</text>
+
+</svg>

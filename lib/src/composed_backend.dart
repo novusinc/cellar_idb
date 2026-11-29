@@ -337,15 +337,27 @@ class ComposedBackend
       );
     }
     await _clearSettled();
-    // What is still staged now was never committed, or was replaced before it was
-    // promoted: nothing names it.
-    for (final staged in await _data.listStaged()) {
-      if (_committing.contains(staged.id)) continue;
-      if (olderThan != Duration.zero && staged.modified.isAfter(before)) {
-        continue;
-      }
+    // What is still staged now has no note. Nearly always it was never committed (a
+    // kill in the middle of a write), or was replaced before it was promoted, and
+    // nothing names it. But a record may name it all the same: a rename is not on the
+    // disk the moment it returns, and a power cut can undo one whose note was already
+    // cleared. So the records are asked before anything is thrown away.
+    final left = [
+      for (final staged in await _data.listStaged())
+        if (!_committing.contains(staged.id) &&
+            (olderThan == Duration.zero || !staged.modified.isAfter(before)))
+          staged.id,
+    ];
+    if (left.isEmpty) return;
+    final named = await _metadata.keysNamingStaged(partition, left.toSet());
+    for (final id in left) {
       try {
-        await _data.discardStaged(staged.id);
+        final key = named[id];
+        if (key != null) {
+          await _afterCommit(key: key);
+        } else {
+          await _data.discardStaged(id);
+        }
       } catch (error, stackTrace) {
         // One that a writer still holds open cannot be removed, and is not ours.
         _onError?.call(error, stackTrace);
