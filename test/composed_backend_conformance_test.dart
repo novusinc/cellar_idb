@@ -7,6 +7,7 @@ import 'package:test/test.dart';
 
 import 'support/deferred_backend.dart';
 import 'support/engines.dart';
+import 'support/engines_io.dart';
 
 /// The contract every `StorageBackend` passes, over bytes in files and records in each
 /// engine: what a backend built from this package must do exactly as the file system

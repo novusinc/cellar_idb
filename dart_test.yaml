@@ -1,0 +1,11 @@
+# The default target is the VM. The browser tests run explicitly with -p chrome.
+#
+#   dart test                              # the VM: memory and SQLite
+#   dart test -p chrome test/platform/web  # real IndexedDB and OPFS in Chrome
+platforms: [vm]
+
+# On CI (Chrome for Testing), --no-sandbox is required. Locally it is harmless.
+override_platforms:
+  chrome:
+    settings:
+      arguments: --no-sandbox --disable-gpu

@@ -9,6 +9,7 @@ import 'package:idb_shim/idb_shim.dart';
 import 'package:test/test.dart';
 
 import 'support/engines.dart';
+import 'support/engines_io.dart';
 
 Uint8List bytes(int n, [int seed = 0]) =>
     Uint8List.fromList(List.generate(n, (i) => (i + seed) & 0xff));
@@ -451,5 +452,5 @@ void main() {
         },
       );
     });
-  });
+  }, [memoryEngine, sqliteEngine]);
 }

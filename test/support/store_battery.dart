@@ -1,0 +1,608 @@
+import 'package:cellar/cellar.dart' show EvictionOrder, EvictionPolicy;
+import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/cellar_idb.dart';
+import 'package:idb_shim/idb_shim.dart';
+import 'package:test/test.dart';
+
+import 'engines.dart';
+
+/// The base of every time in these tests, so that a time is readable.
+final DateTime t0 = DateTime.utc(2026, 11, 29, 12);
+
+DateTime at(int seconds) => t0.add(Duration(seconds: seconds));
+
+ObjectInfo info(
+  String key, {
+  int size = 10,
+  int written = 0,
+  String? contentType,
+  Map<String, String> metadata = const {},
+}) => ObjectInfo(
+  key: key,
+  size: size,
+  lastModified: at(written),
+  contentType: contentType,
+  metadata: metadata,
+);
+
+/// The contract of [IdbFileMetadataStore], run on one engine.
+void runStoreBattery(Engine engine) {
+  {
+    late IdbFactory factory;
+    late Future<void> Function() cleanUp;
+    late IdbFileMetadataStore store;
+    var now = t0;
+    final errors = <Object>[];
+
+    setUp(() async {
+      (factory, cleanUp) = await engine.create();
+      now = t0;
+      errors.clear();
+      store = await IdbFileMetadataStore.open(
+        factory,
+        'meta.db',
+        now: () => now,
+        onError: (error, _) => errors.add(error),
+      );
+    });
+
+    tearDown(() async {
+      await store.close();
+      await cleanUp();
+    });
+
+    group('records', () {
+      test('a committed record is read back whole', () async {
+        await store.commit(
+          'files',
+          info(
+            'u/a',
+            size: 42,
+            written: 5,
+            contentType: 'image/png',
+            metadata: {'fileId': 'f1', 'kind': 'conversion'},
+          ),
+        );
+        final got = (await store.get('files', 'u/a'))!;
+        expect(got.key, 'u/a');
+        expect(got.size, 42);
+        expect(got.lastModified, at(5));
+        expect(got.contentType, 'image/png');
+        expect(got.metadata, {'fileId': 'f1', 'kind': 'conversion'});
+      });
+
+      test(
+        'a missing record is null, and so is the same key in another partition',
+        () async {
+          await store.commit('files', info('k'));
+          expect(await store.get('files', 'nope'), isNull);
+          expect(await store.get('other', 'k'), isNull);
+        },
+      );
+
+      test('a record has no use fields until it is used', () async {
+        await store.commit('files', info('k'));
+        final got = (await store.get('files', 'k'))!;
+        expect(
+          got.metadata.keys.where((k) => k.startsWith('cellar.')),
+          isEmpty,
+        );
+      });
+
+      test('commit replaces the record of the same key', () async {
+        await store.commit('files', info('k', size: 10, contentType: 'a/b'));
+        await store.commit('files', info('k', size: 25, written: 9));
+        final got = (await store.get('files', 'k'))!;
+        expect(got.size, 25);
+        expect(got.lastModified, at(9));
+        expect(got.contentType, isNull);
+      });
+
+      test('the use of a copied object travels in its metadata', () async {
+        await store.commit(
+          'files',
+          info(
+            'k',
+            written: 1,
+            metadata: {
+              'cellar.accessedAt': '${at(50).microsecondsSinceEpoch}',
+              'cellar.accessCount': '4',
+              'mine': 'x',
+            },
+          ),
+        );
+        final got = (await store.get('files', 'k'))!;
+        expect(
+          got.metadata['cellar.accessedAt'],
+          '${at(50).microsecondsSinceEpoch}',
+        );
+        expect(got.metadata['cellar.accessCount'], '4');
+        expect(got.metadata['mine'], 'x');
+      });
+
+      test(
+        'list returns the keys that start with the prefix, in one partition',
+        () async {
+          await store.commit('files', info('a/1'));
+          await store.commit('files', info('a/2'));
+          await store.commit('files', info('ab'));
+          await store.commit('files', info('b/1'));
+          await store.commit('other', info('a/9'));
+          List<String> keys(List<ObjectInfo> l) =>
+              (l.map((i) => i.key).toList()..sort());
+          expect(keys(await store.list('files', 'a/')), ['a/1', 'a/2']);
+          expect(keys(await store.list('files', 'a')), ['a/1', 'a/2', 'ab']);
+          expect(keys(await store.list('files', '')), [
+            'a/1',
+            'a/2',
+            'ab',
+            'b/1',
+          ]);
+          expect(keys(await store.list('other', '')), ['a/9']);
+          expect(await store.list('files', 'zzz'), isEmpty);
+        },
+      );
+
+      test(
+        'remove deletes one record, and a missing one is not an error',
+        () async {
+          await store.commit('files', info('a'));
+          await store.commit('files', info('b'));
+          await store.remove('files', 'a');
+          await store.remove('files', 'a');
+          expect(await store.get('files', 'a'), isNull);
+          expect(await store.get('files', 'b'), isNotNull);
+        },
+      );
+
+      test(
+        'removePrefix deletes what starts with the prefix and nothing else',
+        () async {
+          await store.commit('files', info('a/1', size: 1));
+          await store.commit('files', info('a/2', size: 2));
+          await store.commit('files', info('ab', size: 4));
+          await store.commit('other', info('a/1', size: 8));
+          await store.removePrefix('files', 'a/');
+          expect((await store.list('files', '')).map((i) => i.key), ['ab']);
+          expect(await store.get('other', 'a/1'), isNotNull);
+          expect(await store.totalBytes(partition: 'files'), 4);
+          expect(await store.count('files'), 1);
+        },
+      );
+
+      test('patch sets and removes the caller\'s metadata', () async {
+        await store.commit('files', info('k', metadata: {'a': '1', 'b': '2'}));
+        await store.patch('files', 'k', {'a': null, 'c': '3'});
+        expect((await store.get('files', 'k'))!.metadata, {'b': '2', 'c': '3'});
+      });
+
+      test(
+        'patch of a record that is not there throws FileNotFoundError',
+        () async {
+          await expectLater(
+            store.patch('files', 'nope', {'a': '1'}),
+            throwsA(isA<FileNotFoundError>()),
+          );
+        },
+      );
+
+      test('patch of the two use keys sets the use fields', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.patch('files', 'k', {
+          'cellar.accessedAt': '${at(30).microsecondsSinceEpoch}',
+          'cellar.accessCount': '7',
+        });
+        final got = (await store.get('files', 'k'))!;
+        expect(
+          got.metadata['cellar.accessedAt'],
+          '${at(30).microsecondsSinceEpoch}',
+        );
+        expect(got.metadata['cellar.accessCount'], '7');
+        expect(
+          (await store.candidates(
+            partitions: {'files'},
+            order: EvictionOrder.leastFrequentlyUsed,
+            limit: 1,
+          )).single.key,
+          'k',
+        );
+      });
+    });
+
+    group('totals', () {
+      test(
+        'they follow commits, overwrites and removes in one partition',
+        () async {
+          expect(await store.totalBytes(partition: 'files'), 0);
+          await store.commit('files', info('a', size: 10));
+          await store.commit('files', info('b', size: 5));
+          expect(await store.totalBytes(partition: 'files'), 15);
+          expect(await store.count('files'), 2);
+          await store.commit('files', info('a', size: 30));
+          expect(await store.totalBytes(partition: 'files'), 35);
+          expect(await store.count('files'), 2);
+          await store.remove('files', 'b');
+          expect(await store.totalBytes(partition: 'files'), 30);
+          expect(await store.count('files'), 1);
+        },
+      );
+
+      test('a partition has its own, and no partition adds them all', () async {
+        await store.commit('files', info('a', size: 10));
+        await store.commit('other', info('a', size: 7));
+        expect(await store.totalBytes(partition: 'files'), 10);
+        expect(await store.totalBytes(partition: 'other'), 7);
+        expect(await store.totalBytes(), 17);
+      });
+
+      test(
+        'under a prefix they are the sum of the records that match',
+        () async {
+          await store.commit('files', info('a/1', size: 1));
+          await store.commit('files', info('a/2', size: 2));
+          await store.commit('files', info('b/1', size: 4));
+          expect(await store.totalBytes(partition: 'files', prefix: 'a/'), 3);
+          expect(await store.totalBytes(partition: 'files', prefix: 'b'), 4);
+          expect(await store.totalBytes(prefix: 'a/'), 3);
+        },
+      );
+    });
+
+    group('candidates', () {
+      Future<List<String>> keys(
+        EvictionOrder order, {
+        Set<String> partitions = const {'files'},
+        String prefix = '',
+        int limit = 100,
+        int skip = 0,
+      }) async => (await store.candidates(
+        partitions: partitions,
+        prefix: prefix,
+        order: order,
+        limit: limit,
+        skip: skip,
+      )).map((i) => i.key).toList();
+
+      test('oldest written goes first', () async {
+        await store.commit('files', info('c', written: 3));
+        await store.commit('files', info('a', written: 1));
+        await store.commit('files', info('b', written: 2));
+        expect(await keys(EvictionOrder.oldestWritten), ['a', 'b', 'c']);
+      });
+
+      test('a tie is broken by key', () async {
+        await store.commit('files', info('b', written: 1));
+        await store.commit('files', info('a', written: 1));
+        await store.commit('files', info('c', written: 1));
+        expect(await keys(EvictionOrder.oldestWritten), ['a', 'b', 'c']);
+        expect(await keys(EvictionOrder.leastRecentlyUsed), ['a', 'b', 'c']);
+      });
+
+      test('least recently used counts the later of written and read', () async {
+        await store.commit('files', info('a', written: 1));
+        await store.commit('files', info('b', written: 2));
+        await store.commit('files', info('c', written: 3));
+        // a is read last: it moves to the end.
+        await store.noteUse('files', 'a', at(10));
+        expect(await keys(EvictionOrder.leastRecentlyUsed), ['b', 'c', 'a']);
+        // A read earlier than the write changes nothing about the order of use.
+        await store.noteUse('files', 'c', at(0));
+        expect(await keys(EvictionOrder.leastRecentlyUsed), ['b', 'c', 'a']);
+      });
+
+      test('least frequently used goes by count, then by last use', () async {
+        await store.commit('files', info('a', written: 1));
+        await store.commit('files', info('b', written: 2));
+        await store.commit('files', info('c', written: 3));
+        // The window is a minute, so uses a minute apart each count.
+        for (var i = 0; i < 3; i++) {
+          await store.noteUse('files', 'a', at(100 + i * 60));
+        }
+        await store.noteUse('files', 'b', at(100));
+        expect(await keys(EvictionOrder.leastFrequentlyUsed), ['c', 'b', 'a']);
+      });
+
+      test('skip and limit page through the order', () async {
+        for (var i = 0; i < 6; i++) {
+          await store.commit('files', info('k$i', written: i));
+        }
+        expect(await keys(EvictionOrder.oldestWritten, limit: 2), ['k0', 'k1']);
+        expect(await keys(EvictionOrder.oldestWritten, limit: 2, skip: 2), [
+          'k2',
+          'k3',
+        ]);
+        expect(await keys(EvictionOrder.oldestWritten, limit: 10, skip: 5), [
+          'k5',
+        ]);
+        expect(await keys(EvictionOrder.oldestWritten, skip: 6), isEmpty);
+        expect(await keys(EvictionOrder.oldestWritten, limit: 0), isEmpty);
+      });
+
+      test('a prefix keeps only what starts with it', () async {
+        await store.commit('files', info('a/1', written: 1));
+        await store.commit('files', info('b/1', written: 2));
+        await store.commit('files', info('a/2', written: 3));
+        expect(await keys(EvictionOrder.oldestWritten, prefix: 'a/'), [
+          'a/1',
+          'a/2',
+        ]);
+        expect(
+          await keys(
+            EvictionOrder.oldestWritten,
+            prefix: 'a/',
+            limit: 1,
+            skip: 1,
+          ),
+          ['a/2'],
+        );
+      });
+
+      test('several partitions are merged into one order', () async {
+        await store.commit('files', info('f1', written: 1));
+        await store.commit('files', info('f3', written: 3));
+        await store.commit('other', info('o2', written: 2));
+        await store.commit('other', info('o4', written: 4));
+        expect(
+          await keys(
+            EvictionOrder.oldestWritten,
+            partitions: {'files', 'other'},
+          ),
+          ['f1', 'o2', 'f3', 'o4'],
+        );
+        expect(
+          await keys(
+            EvictionOrder.oldestWritten,
+            partitions: {'files', 'other'},
+            limit: 2,
+            skip: 1,
+          ),
+          ['o2', 'f3'],
+        );
+      });
+
+      test('a partition with nothing in it gives nothing', () async {
+        expect(await keys(EvictionOrder.leastRecentlyUsed), isEmpty);
+      });
+
+      test(
+        'what it returns carries the use as cellar\'s policies read it',
+        () async {
+          await store.commit('files', info('a', written: 1));
+          await store.noteUse('files', 'a', at(20));
+          final got = (await store.candidates(
+            partitions: {'files'},
+            order: EvictionOrder.leastRecentlyUsed,
+            limit: 1,
+          )).single;
+          expect(
+            got.metadata['cellar.accessedAt'],
+            '${at(20).microsecondsSinceEpoch}',
+          );
+          expect(got.metadata['cellar.accessCount'], '1');
+          // The policy of cellar's own ranks it as the store does.
+          expect(
+            EvictionPolicy.leastRecentlyUsed.compare(
+              got,
+              info('x', written: 5),
+            ),
+            greaterThan(0),
+          );
+        },
+      );
+    });
+
+    group('noteUse', () {
+      test('moves the last use forward and counts it', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.noteUse('files', 'k', at(10));
+        final got = (await store.get('files', 'k'))!;
+        expect(
+          got.metadata['cellar.accessedAt'],
+          '${at(10).microsecondsSinceEpoch}',
+        );
+        expect(got.metadata['cellar.accessCount'], '1');
+      });
+
+      test('a second use inside the window is not written', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.noteUse('files', 'k', at(10));
+        await store.noteUse('files', 'k', at(40));
+        final got = (await store.get('files', 'k'))!;
+        expect(got.metadata['cellar.accessCount'], '1');
+        expect(
+          got.metadata['cellar.accessedAt'],
+          '${at(10).microsecondsSinceEpoch}',
+        );
+      });
+
+      test('a use after the window is', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.noteUse('files', 'k', at(10));
+        await store.noteUse('files', 'k', at(70));
+        final got = (await store.get('files', 'k'))!;
+        expect(got.metadata['cellar.accessCount'], '2');
+        expect(
+          got.metadata['cellar.accessedAt'],
+          '${at(70).microsecondsSinceEpoch}',
+        );
+      });
+
+      test('the last use never moves back', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.noteUse('files', 'k', at(100));
+        await store.noteUse('files', 'k', at(10));
+        expect(
+          (await store.get('files', 'k'))!.metadata['cellar.accessedAt'],
+          '${at(100).microsecondsSinceEpoch}',
+        );
+      });
+
+      test('a use of a key with no record is ignored', () async {
+        await store.noteUse('files', 'nope', at(1));
+        expect(await store.get('files', 'nope'), isNull);
+        expect(await store.count('files'), 0);
+        expect(errors, isEmpty);
+      });
+
+      test(
+        'a use that cannot be written is reported and does not throw',
+        () async {
+          await store.commit('files', info('k'));
+          await store.close();
+          await store.noteUse('files', 'k', at(1));
+          expect(errors, hasLength(1));
+          // Reopen so that tearDown has something to close.
+          store = await IdbFileMetadataStore.open(factory, 'meta.db');
+        },
+      );
+
+      test('a rewrite starts the use again', () async {
+        await store.commit('files', info('k', written: 1));
+        await store.noteUse('files', 'k', at(10));
+        await store.commit('files', info('k', written: 20));
+        final got = (await store.get('files', 'k'))!;
+        expect(got.metadata.containsKey('cellar.accessCount'), isFalse);
+      });
+    });
+
+    group('rebuild', () {
+      DataEntry file(String key, int size, int modified) =>
+          DataEntry(key: key, size: size, modified: at(modified));
+
+      // The files and records of these tests are seconds old: an hour on, they are
+      // all well past the grace period.
+      setUp(() => now = at(3600));
+
+      test(
+        'adds a record for a file that has none, and drops one whose file is gone',
+        () async {
+          await store.commit('files', info('kept', size: 5, written: 1));
+          await store.commit('files', info('gone', size: 9, written: 2));
+          final report = await store.rebuild(
+            'files',
+            Stream.fromIterable([file('kept', 5, 1), file('new', 7, 3)]),
+          );
+          expect(report, const RebuildReport(kept: 1, added: 1, dropped: 1));
+          expect(await store.get('files', 'gone'), isNull);
+          final added = (await store.get('files', 'new'))!;
+          expect(added.size, 7);
+          expect(added.lastModified, at(3));
+          expect(added.contentType, isNull);
+          expect(added.metadata, isEmpty);
+        },
+      );
+
+      test('the totals are the sum of what is there afterwards', () async {
+        await store.commit('files', info('kept', size: 5));
+        await store.commit('files', info('gone', size: 9));
+        // Drift: a total that is wrong, as one a crash could leave.
+        await store.commit('files', info('x', size: 1));
+        await store.remove('files', 'x');
+        await store.rebuild(
+          'files',
+          Stream.fromIterable([file('kept', 5, 0), file('new', 7, 0)]),
+        );
+        expect(await store.totalBytes(partition: 'files'), 12);
+        expect(await store.count('files'), 2);
+      });
+
+      test(
+        'a record whose size differs from its file takes the file\'s',
+        () async {
+          await store.commit(
+            'files',
+            info('k', size: 5, written: 1, contentType: 'a/b'),
+          );
+          final report = await store.rebuild(
+            'files',
+            Stream.value(file('k', 8, 6)),
+          );
+          expect(report.kept, 1);
+          final got = (await store.get('files', 'k'))!;
+          expect(got.size, 8);
+          expect(got.lastModified, at(6));
+          expect(got.contentType, 'a/b');
+          expect(await store.totalBytes(partition: 'files'), 8);
+        },
+      );
+
+      test('another partition is left alone', () async {
+        await store.commit('other', info('o', size: 3));
+        await store.rebuild('files', Stream.value(file('f', 1, 0)));
+        expect(await store.get('other', 'o'), isNotNull);
+        expect(await store.totalBytes(partition: 'other'), 3);
+      });
+
+      test(
+        'a record or a file written within the grace period is left alone',
+        () async {
+          // A write in progress has the file and not yet the record, or the record
+          // and not yet the file in the listing that was taken before it.
+          await store.commit('files', info('recent', size: 5, written: 3600));
+          final report = await store.rebuild(
+            'files',
+            Stream.value(file('inflight', 9, 3590)),
+          );
+          expect(report, const RebuildReport(kept: 1));
+          expect(await store.get('files', 'recent'), isNotNull);
+          expect(await store.get('files', 'inflight'), isNull);
+          expect(await store.totalBytes(partition: 'files'), 5);
+        },
+      );
+
+      test('what is older than the grace period is not', () async {
+        await store.commit('files', info('old', size: 5, written: 3000));
+        final report = await store.rebuild(
+          'files',
+          Stream.value(file('orphan', 9, 3000)),
+        );
+        expect(report, const RebuildReport(added: 1, dropped: 1));
+      });
+
+      test('an empty partition and an empty listing', () async {
+        expect(
+          await store.rebuild('files', const Stream.empty()),
+          const RebuildReport(),
+        );
+        expect(await store.totalBytes(partition: 'files'), 0);
+      });
+    });
+
+    group('upgrade', () {
+      test(
+        'a new index added in a later version keeps every record and fills itself',
+        () async {
+          for (var i = 0; i < 5; i++) {
+            await store.commit('files', info('k$i', size: 100 + i, written: i));
+          }
+          await store.close();
+          final upgraded = await factory.open(
+            'meta.db',
+            version: 2,
+            onUpgradeNeeded: (event) {
+              IdbFileMetadataStore.createSchema(event);
+              event.transaction
+                  .objectStore(IdbFileMetadataStore.recordsStore)
+                  .createIndex('byTime', ['partition', 'lastModified', 'size']);
+            },
+          );
+          final txn = upgraded.transaction(
+            IdbFileMetadataStore.recordsStore,
+            idbModeReadOnly,
+          );
+          final records = txn.objectStore(IdbFileMetadataStore.recordsStore);
+          expect(await records.count(), 5);
+          final first = await records.index('byTime').getAll(null, 2);
+          expect(first, hasLength(2));
+          await txn.completed;
+          upgraded.close();
+          // Reopen the store at the version the test's tearDown expects.
+          store = IdbFileMetadataStore(
+            await factory.open('meta.db', version: 2),
+          );
+          expect(await store.get('files', 'k3'), isNotNull);
+        },
+      );
+    });
+  }
+}

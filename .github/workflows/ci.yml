@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The Dart of the Flutter in .fvmrc (3.44.6): 3.12.2.
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.12.2
+      - run: dart pub get
+      - run: make DART=dart format analyze
+      # The VM: idb_shim's memory engine, SQLite, the kill tests, and a database
+      # written by every release of idb_sqflite this package was pinned to.
+      - run: make DART=dart test
+      # Real IndexedDB and OPFS. Chrome is on the runner.
+      - run: make DART=dart test-web
