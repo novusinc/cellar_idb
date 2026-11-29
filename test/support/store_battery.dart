@@ -845,7 +845,7 @@ void runStoreBattery(Engine engine) {
       test('the store answers while a rebuild runs', () async {
         final n = 2000;
         now = at(3600);
-        var answered = 0;
+        final seen = <int>{};
         final rebuild = store.rebuild(
           'files',
           Stream.fromIterable([for (var i = 0; i < n; i++) file('k$i', 3)]),
@@ -853,11 +853,15 @@ void runStoreBattery(Engine engine) {
         var done = false;
         unawaited(rebuild.whenComplete(() => done = true));
         while (!done) {
-          await store.totalBytes(partition: 'files');
-          answered++;
+          seen.add(await store.count('files'));
         }
         await rebuild;
-        expect(answered, greaterThan(2), reason: 'between its pages');
+        // Not all at once: a reader between two pages finds some of the records.
+        expect(
+          seen.where((count) => count > 0 && count < n),
+          isNotEmpty,
+          reason: 'saw only $seen',
+        );
         expect(await store.count('files'), n);
       });
 

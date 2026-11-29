@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -213,6 +214,32 @@ void main() {
         expect(await next.read('k'), bytes(30, 3));
         await next.dispose();
         await expectInStep(disk(), metadata);
+      },
+    );
+
+    test(
+      'a read of a key waits for the file operation owed for it, and sees the new bytes',
+      () async {
+        await dying.write('k', bytes(10, 1));
+        await dying.flush();
+        final hold = faulty.holdPromote = Completer<void>();
+
+        // The record is committed and the new bytes are staged; the rename is held.
+        final write = dying.write('k', bytes(20, 2));
+        while ((await metadata.get('files', 'k'))!.size != 20) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+        var read = false;
+        final reading = dying.read('k').then((b) {
+          read = true;
+          return b;
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(read, isFalse, reason: 'it waits: the key holds the old bytes');
+
+        hold.complete();
+        await write;
+        expect(await reading, bytes(20, 2));
       },
     );
 

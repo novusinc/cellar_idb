@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cellar/cellar_lowlevel.dart';
@@ -30,6 +31,9 @@ class FaultyDataStore implements DataStore {
   /// Whether it has died: every call throws.
   bool dead = false;
 
+  /// When set, a promotion waits for it before it happens.
+  Completer<void>? holdPromote;
+
   void _alive() {
     if (dead) throw Killed();
   }
@@ -43,6 +47,8 @@ class FaultyDataStore implements DataStore {
   Future<bool> promote(String id, String key) {
     _alive();
     if (dieOnPromote) _die();
+    final hold = holdPromote;
+    if (hold != null) return hold.future.then((_) => inner.promote(id, key));
     return inner.promote(id, key);
   }
 
