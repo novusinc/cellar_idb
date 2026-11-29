@@ -121,8 +121,8 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   Future<void> clearOperations(Iterable<int> ids);
 
   /// Brings the records of [partition] into line with its files, [dataListing], which
-  /// must be **in the order of the keys**. In pages of [pageSize] keys, each its own
-  /// transaction, with [pause] between them; how far it got is written down with each
+  /// must be **in the order of the keys**. In pages that write at most [pageSize]
+  /// records, each its own transaction, with [pause] between them; how far it got is written down with each
   /// page, so a rebuild that is cut short takes up where it stopped the next time.
   /// [stop], asked between pages, ends this run early. The report is of the whole
   /// rebuild, every run of it.

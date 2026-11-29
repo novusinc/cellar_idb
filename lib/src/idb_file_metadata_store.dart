@@ -672,10 +672,17 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     }
   }
 
-  /// How many keys a rebuild deals with in one transaction. Measured (see the design
-  /// notes): a larger page does not make a rebuild faster, and makes whoever else
-  /// wants the database wait longer for each one.
-  static const int rebuildPageSize = 500;
+  /// How many records a rebuild writes in one transaction. Whoever else wants the
+  /// database waits for the transaction in hand, so this is what a lookup made during a
+  /// rebuild waits. Measured on SQLite, 50,000 files with no records: at 50 a lookup
+  /// waits 11 ms (p95 13) and the rebuild takes 11.8 s; at 500 it waits 103 ms and the
+  /// rebuild takes 10.5 s; at 5,000, 864 ms and 8.7 s. A larger page buys little
+  /// speed and costs the wait in full.
+  static const int rebuildPageSize = 50;
+
+  /// How many keys a rebuild looks at in one page when there is nothing to write for
+  /// them: reading is cheap, and a page ends by writing down how far it got.
+  static const int rebuildKeysPerPage = 1000;
 
   @override
   Future<RebuildState> rebuildState(String partition) async {
@@ -801,8 +808,9 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// order: a file with no record gets one, a record with no file is removed, and a
   /// record whose size is not its file's takes the file's.
   ///
-  /// - **In pages** of [rebuildPageSize] keys, each its own transaction, with [pause]
-  ///   between them, so the store stays usable and the device is not kept busy.
+  /// - **In pages**, each its own transaction: at most [pageSize] records written
+  ///   ([rebuildPageSize]), or [rebuildKeysPerPage] keys looked at with nothing to
+  ///   write, with [pause] between pages, so the store stays usable meanwhile.
   /// - **It remembers how far it got**, in the transaction of each page. A rebuild
   ///   that is interrupted (the application is closed) takes up after the last key it
   ///   dealt with the next time it is called; one that finished starts again from the
@@ -875,7 +883,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     var restored = state.soFar.restored;
 
     final files = StreamIterator(dataListing);
-    final records = _RecordPages(this, partition, cursor, pageSize);
+    final records = _RecordPages(this, partition, cursor, rebuildKeysPerPage);
     try {
       String? previous;
       Future<DataEntry?> nextFile() async {
@@ -988,6 +996,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       var file = await nextFile();
       var record = await records.next();
       var last = cursor ?? '';
+      var writes = 0;
       while (file != null || record != null) {
         final recordKey = record?['key'] as String?;
         final order = file == null
@@ -999,17 +1008,21 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
           page.add(_Step(file!.key, file, null));
           last = file.key;
           file = await nextFile();
+          writes++;
         } else if (order > 0) {
           page.add(_Step(recordKey!, null, record));
           last = recordKey;
           record = await records.next();
+          writes++;
         } else {
           page.add(_Step(recordKey!, file, record));
+          if (record!['size'] != file!.size) writes++;
           last = recordKey;
           file = await nextFile();
           record = await records.next();
         }
-        if (page.length >= pageSize) {
+        if (writes >= pageSize || page.length >= rebuildKeysPerPage) {
+          writes = 0;
           await commitPage(last);
           if (stop?.call() ?? false) {
             return RebuildReport(

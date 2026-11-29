@@ -85,9 +85,10 @@ class ComposedBackend
   /// checked against its files in this database (it was lost and made again), a
   /// rebuild starts **in the background**: `open` does not wait for it, and the backend
   /// is usable at once, because a lookup of an object whose record is not back yet
-  /// finds its file and makes the record there and then. The rebuild works in pages
-  /// with [rebuildPause] between them, remembers how far it got, and takes up from
-  /// there the next time the application runs. [rebuilt] completes when it is done, and
+  /// finds its file and makes the record there and then. The rebuild works in short
+  /// pages (a lookup made meanwhile waits about a hundredth of a second), with
+  /// [rebuildPause] between them if the application wants it slower still, remembers
+  /// how far it got, and takes up from there the next time the application runs. [rebuilt] completes when it is done, and
   /// [onRebuilt] is told.
   ///
   /// [onError] is told of what failed without failing a caller. [onLost] is told of a
@@ -98,7 +99,7 @@ class ComposedBackend
     required JournaledMetadataStore metadata,
     String keyPrefix = '',
     Duration staleAfter = Duration.zero,
-    Duration rebuildPause = const Duration(milliseconds: 20),
+    Duration rebuildPause = Duration.zero,
     DateTime Function()? now,
     void Function(Object error, StackTrace stackTrace)? onError,
     void Function(String key)? onLost,
