@@ -35,12 +35,12 @@ void main() {
     late IdbFileMetadataStore metadata;
     late FileDataStore data;
     late ComposedBackend backend;
-    var clock = DateTime.utc(2026, 11, 29, 12);
+    var clock = DateTime.now().toUtc();
 
     setUp(() async {
       (factory, cleanUp) = await engine.create();
       dir = await Directory.systemTemp.createTemp('cellar_idb_data_');
-      clock = DateTime.utc(2026, 11, 29, 12);
+      clock = DateTime.now().toUtc();
       metadata = await IdbFileMetadataStore.open(
         factory,
         'meta.db',
@@ -136,6 +136,7 @@ void main() {
           expect(await backend.exists('orphan'), isFalse);
           expect(await backend.list(''), isEmpty);
           expect(await metadata.totalBytes(partition: 'files'), 0);
+          clock = clock.add(const Duration(hours: 1));
           await backend.reconcile('');
           expect(await backend.exists('orphan'), isTrue);
           expect(await metadata.totalBytes(partition: 'files'), 20);
@@ -146,6 +147,7 @@ void main() {
         await backend.write('a', bytes(10));
         await backend.write('b', bytes(10));
         await data.delete('a');
+        clock = clock.add(const Duration(hours: 1));
         await backend.reconcile('');
         expect(await backend.exists('a'), isFalse);
         expect(await backend.exists('b'), isTrue);
@@ -394,6 +396,7 @@ void main() {
             await Future<void>.delayed(const Duration(milliseconds: 5));
           }
           // Read k0 so that it is the most recently used.
+          clock = clock.add(const Duration(hours: 1));
           await cellar.read('k0');
           await settleUses();
           await cellar.write('k4', bytes(30));

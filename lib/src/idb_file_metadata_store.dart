@@ -439,16 +439,20 @@ class IdbFileMetadataStore implements FileMetadataStore {
     String partition,
     Stream<DataEntry> dataListing,
   ) async {
-    final files = <String, DataEntry>{};
-    await for (final entry in dataListing) {
-      files[entry.key] = entry;
-    }
-    // Anything written since this moment may be a write in progress that the listing
-    // missed or that has not committed its record yet: it is left for the next pass.
+    // The listing is of the files as they were from about now. Whatever is committed
+    // after this moment, and whatever file appears after it, the listing may not show
+    // (a write puts the bytes down and then commits the record), so it is left for
+    // the next pass: judging it by the clock when the listing ends would delete the
+    // record of a write that landed while a long listing ran. The grace period is for
+    // the commit that is just behind its bytes and for clocks that differ a little.
     final cutoff = _now()
         .subtract(_rebuildGrace)
         .toUtc()
         .microsecondsSinceEpoch;
+    final files = <String, DataEntry>{};
+    await for (final entry in dataListing) {
+      files[entry.key] = entry;
+    }
 
     // The snapshot is a file read, which cannot happen inside a transaction (a
     // browser ends one that waits for anything but its own requests), so it is
@@ -490,7 +494,8 @@ class IdbFileMetadataStore implements FileMetadataStore {
       final record = Map<String, Object?>.of(_asMap(raw));
       final key = record['key']! as String;
       final file = files[key];
-      final recent = (record['lastModified']! as int) > cutoff;
+      final recent =
+          ((record['committedAt'] ?? record['lastModified'])! as int) > cutoff;
       seen.add(key);
       if (file == null && !recent) {
         await records.delete([partition, key]);
@@ -597,6 +602,10 @@ class IdbFileMetadataStore implements FileMetadataStore {
       'key': info.key,
       'size': info.size,
       'lastModified': info.lastModified.toUtc().microsecondsSinceEpoch,
+      // When this record was written, which is not when the bytes were: a file moved
+      // in keeps the time it had. A rebuild leaves alone what was committed since its
+      // listing began.
+      'committedAt': _now().toUtc().microsecondsSinceEpoch,
       'metadata': metadata,
     };
     final contentType = info.contentType;

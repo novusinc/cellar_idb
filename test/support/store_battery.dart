@@ -469,16 +469,22 @@ void runStoreBattery(Engine engine) {
       DataEntry file(String key, int size, int modified) =>
           DataEntry(key: key, size: size, modified: at(modified));
 
-      // The files and records of these tests are seconds old: an hour on, they are
-      // all well past the grace period.
-      setUp(() => now = at(3600));
+      // The records of these tests are committed at the start of the hour, and the
+      // rebuild runs at the end of it: well past the grace period.
+      Future<RebuildReport> rebuildLater(
+        String partition,
+        Stream<DataEntry> listing,
+      ) {
+        now = at(3600);
+        return store.rebuild(partition, listing);
+      }
 
       test(
         'adds a record for a file that has none, and drops one whose file is gone',
         () async {
           await store.commit('files', info('kept', size: 5, written: 1));
           await store.commit('files', info('gone', size: 9, written: 2));
-          final report = await store.rebuild(
+          final report = await rebuildLater(
             'files',
             Stream.fromIterable([file('kept', 5, 1), file('new', 7, 3)]),
           );
@@ -498,7 +504,7 @@ void runStoreBattery(Engine engine) {
         // Drift: a total that is wrong, as one a crash could leave.
         await store.commit('files', info('x', size: 1));
         await store.remove('files', 'x');
-        await store.rebuild(
+        await rebuildLater(
           'files',
           Stream.fromIterable([file('kept', 5, 0), file('new', 7, 0)]),
         );
@@ -513,7 +519,7 @@ void runStoreBattery(Engine engine) {
             'files',
             info('k', size: 5, written: 1, contentType: 'a/b'),
           );
-          final report = await store.rebuild(
+          final report = await rebuildLater(
             'files',
             Stream.value(file('k', 8, 6)),
           );
@@ -528,18 +534,19 @@ void runStoreBattery(Engine engine) {
 
       test('another partition is left alone', () async {
         await store.commit('other', info('o', size: 3));
-        await store.rebuild('files', Stream.value(file('f', 1, 0)));
+        await rebuildLater('files', Stream.value(file('f', 1, 0)));
         expect(await store.get('other', 'o'), isNotNull);
         expect(await store.totalBytes(partition: 'other'), 3);
       });
 
       test(
-        'a record or a file written within the grace period is left alone',
+        'a record committed, or a file written, just before the rebuild is left alone',
         () async {
           // A write in progress has the file and not yet the record, or the record
-          // and not yet the file in the listing that was taken before it.
-          await store.commit('files', info('recent', size: 5, written: 3600));
-          final report = await store.rebuild(
+          // and not yet the file in a listing that was taken before it.
+          now = at(3590);
+          await store.commit('files', info('recent', size: 5, written: 3590));
+          final report = await rebuildLater(
             'files',
             Stream.value(file('inflight', 9, 3590)),
           );
@@ -551,17 +558,52 @@ void runStoreBattery(Engine engine) {
       );
 
       test('what is older than the grace period is not', () async {
+        now = at(3000);
         await store.commit('files', info('old', size: 5, written: 3000));
-        final report = await store.rebuild(
+        final report = await rebuildLater(
           'files',
           Stream.value(file('orphan', 9, 3000)),
         );
         expect(report, const RebuildReport(added: 1, dropped: 1));
       });
 
+      test(
+        'a record committed while a long listing ran is not dropped for the file the listing missed',
+        () async {
+          // The listing starts at the beginning of the hour and takes five minutes; a
+          // write lands in the middle, and its file is not in what was listed.
+          now = at(3600);
+          Stream<DataEntry> slowListing() async* {
+            now = at(3630);
+            await store.commit('files', info('during', size: 5, written: 3630));
+            now = at(3900);
+          }
+
+          final report = await store.rebuild('files', slowListing());
+          expect(report, const RebuildReport(kept: 1));
+          expect(await store.get('files', 'during'), isNotNull);
+          expect(await store.totalBytes(partition: 'files'), 5);
+        },
+      );
+
+      test(
+        'a file moved in, which keeps the old time it had, is kept all the same',
+        () async {
+          now = at(3590);
+          // Its bytes were last written a month ago; its record is a second old.
+          await store.commit(
+            'files',
+            info('moved', size: 5, written: -30 * 24 * 3600),
+          );
+          final report = await rebuildLater('files', const Stream.empty());
+          expect(report, const RebuildReport(kept: 1));
+          expect(await store.get('files', 'moved'), isNotNull);
+        },
+      );
+
       test('an empty partition and an empty listing', () async {
         expect(
-          await store.rebuild('files', const Stream.empty()),
+          await rebuildLater('files', const Stream.empty()),
           const RebuildReport(),
         );
         expect(await store.totalBytes(partition: 'files'), 0);
