@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:cellar/cellar.dart';
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/cellar_idb.dart';
+import 'package:cellar_idb/src/checksum.dart';
 import 'package:idb_shim/idb_shim.dart';
 import 'package:test/test.dart';
 
@@ -116,6 +117,9 @@ abstract interface class OutsideFiles {
 
   /// Whether a file is at [path].
   Future<bool> exists(String path);
+
+  /// The bytes of the file at [path].
+  Future<Uint8List> read(String path);
 }
 
 /// The contract of [ComposedBackend], run over [engine]'s database and the data stores
@@ -539,6 +543,30 @@ void runBackendBattery(
         expect(await data.exists('k'), isFalse);
         await backend.flush();
         await expectInSync(data, metadata);
+      },
+    );
+
+    test(
+      'a write whose staged bytes another process removed fails, even when the previous object had the same size',
+      () async {
+        // Edge case E35, made exact by the checksum: the key's bytes are summed.
+        await backend.write('k', bytes(10, 1));
+        data.beforePromote = (id) async {
+          data.beforePromote = null;
+          await data.discardStaged(id);
+        };
+        await expectLater(
+          backend.write('k', bytes(10, 2)),
+          throwsA(
+            isA<WriteError>().having(
+              (e) => e.cause,
+              'cause',
+              isA<StagedBytesLost>(),
+            ),
+          ),
+        );
+        expect(await backend.head('k'), isNull);
+        expect(await data.exists('k'), isFalse);
       },
     );
 
@@ -1182,6 +1210,256 @@ void runBackendBattery(
         // object, as it is not at any other time.
         await data.write('stray', bytes(5));
         expect(await backend.head('stray'), isNull);
+      },
+    );
+  });
+
+  group('the checksum', () {
+    /// The application closed and opened again: a backend that has checked nothing yet.
+    Future<void> nextSession({bool checkEveryRead = false}) async {
+      await backend.dispose();
+      backend = await ComposedBackend.open(
+        partition: 'files',
+        data: data,
+        metadata: metadata,
+        checkEveryRead: checkEveryRead,
+        now: () => clock,
+        onLost: lost.add,
+      );
+    }
+
+    test(
+      'a large write whose staging fails while its bytes are summed fails with that error, and no other',
+      () async {
+        // Summed a slice at a time, so the staging can fail before it is awaited.
+        data.dead = true;
+        await expectLater(
+          backend.write('k', bytes(1 << 20)),
+          throwsA(isA<Killed>()),
+        );
+        data.dead = false;
+        expect(await backend.head('k'), isNull);
+      },
+    );
+
+    test(
+      'a write records the CRC-32 of its bytes, a stream write and a copy too',
+      () async {
+        await backend.write('a', bytes(1000, 1));
+        await backend.writeStream(
+          'b',
+          Stream.fromIterable([bytes(300, 2), bytes(5, 3)]),
+        );
+        await backend.copy('a', 'c');
+        expect(
+          (await metadata.entry('files', 'a'))!.checksum,
+          Checksum.of(bytes(1000, 1)),
+        );
+        expect(
+          (await metadata.entry('files', 'b'))!.checksum,
+          Checksum.of([...bytes(300, 2), ...bytes(5, 3)]),
+        );
+        expect(
+          (await metadata.entry('files', 'c'))!.checksum,
+          Checksum.of(bytes(1000, 1)),
+        );
+        expect(await backend.read('a'), bytes(1000, 1));
+      },
+    );
+
+    test(
+      'a file changed from outside to other bytes of the same size fails a whole read, and its object goes',
+      () async {
+        await backend.write('k', bytes(100, 1));
+        await data.inner.write('k', bytes(100, 2));
+        await nextSession();
+        await expectLater(
+          backend.read('k'),
+          throwsA(isA<CorruptedFileError>()),
+        );
+        expect(await backend.head('k'), isNull);
+        expect(await data.exists('k'), isFalse);
+        expect(lost, ['k']);
+        expect(await metadata.totalBytes(partition: 'files'), 0);
+        await backend.flush();
+        await expectInSync(data, metadata);
+      },
+    );
+
+    test('a file torn short fails a whole read the same way', () async {
+      await backend.write('k', bytes(100, 1));
+      await data.inner.write('k', Uint8List.sublistView(bytes(100, 1), 0, 60));
+      await nextSession();
+      await expectLater(backend.read('k'), throwsA(isA<CorruptedFileError>()));
+      expect(await backend.head('k'), isNull);
+    });
+
+    test(
+      'a stream read of a damaged file fails at its end, after the bytes, and its object goes',
+      () async {
+        await backend.write('k', bytes(100, 1));
+        await data.inner.write('k', bytes(100, 2));
+        await nextSession();
+        final got = <int>[];
+        await expectLater(
+          backend.readStream('k').forEach(got.addAll),
+          throwsA(isA<CorruptedFileError>()),
+        );
+        expect(got, bytes(100, 2));
+        expect(await backend.head('k'), isNull);
+      },
+    );
+
+    test(
+      'a read in a backend that never wrote or looked up the key is checked against the record',
+      () async {
+        await backend.write('k', bytes(100, 1));
+        await data.inner.write('k', bytes(100, 2));
+        final fresh = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          now: () => clock,
+        );
+        addTearDown(fresh.dispose);
+        await expectLater(fresh.read('k'), throwsA(isA<CorruptedFileError>()));
+        expect(await fresh.head('k'), isNull);
+      },
+    );
+
+    test(
+      'an object is checked at its first whole read of a session, and not again: damage after it is found at the next session',
+      () async {
+        await backend.write('k', bytes(100, 1));
+        await nextSession();
+        expect(await backend.read('k'), bytes(100, 1));
+        await data.inner.write('k', bytes(100, 2));
+        // Checked already in this session: read as it is.
+        expect(await backend.read('k'), bytes(100, 2));
+        await nextSession();
+        await expectLater(
+          backend.read('k'),
+          throwsA(isA<CorruptedFileError>()),
+        );
+      },
+    );
+
+    test(
+      'a write elsewhere, seen by a lookup, makes the next read check again',
+      () async {
+        await backend.write('k', bytes(100, 1));
+        expect(await backend.read('k'), bytes(100, 1));
+        final other = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          now: () => clock,
+        );
+        addTearDown(other.dispose);
+        await other.write('k', bytes(100, 2));
+        expect(await backend.head('k'), isNotNull);
+        await data.inner.write('k', bytes(100, 3));
+        await expectLater(
+          backend.read('k'),
+          throwsA(isA<CorruptedFileError>()),
+        );
+      },
+    );
+
+    test('with checkEveryRead, every whole read is checked', () async {
+      await nextSession(checkEveryRead: true);
+      await backend.write('k', bytes(100, 1));
+      expect(await backend.read('k'), bytes(100, 1));
+      await data.inner.write('k', bytes(100, 2));
+      await expectLater(backend.read('k'), throwsA(isA<CorruptedFileError>()));
+    });
+
+    test('a copy of a damaged object fails, and copies nothing', () async {
+      await backend.write('a', bytes(100, 1));
+      await data.inner.write('a', bytes(100, 2));
+      await nextSession();
+      await expectLater(
+        backend.copy('a', 'b'),
+        throwsA(isA<CorruptedFileError>()),
+      );
+      expect(await backend.head('a'), isNull);
+      expect(await backend.head('b'), isNull);
+      expect(await data.listStaged(), isEmpty);
+      await backend.flush();
+      await expectInSync(data, metadata);
+    });
+
+    test(
+      'an import is not summed, so a read of it is not checked',
+      () async {
+        await backend.importFile('k', await outside!.create(bytes(100, 1)));
+        expect((await metadata.entry('files', 'k'))!.checksum, isNull);
+        await data.inner.write('k', bytes(100, 2));
+        await nextSession();
+        expect(await backend.read('k'), bytes(100, 2));
+      },
+      skip: outside == null ? 'a browser has no paths to import' : false,
+    );
+
+    test(
+      'a read that disagrees with a checksum another tab has replaced is not taken for damage',
+      () async {
+        // Edge case E36: this backend has looked the key up, and knows its checksum;
+        // another tab then writes the key, and what this one knows is stale.
+        await backend.write('k', bytes(100, 1));
+        await nextSession();
+        expect(await backend.head('k'), isNotNull);
+        final other = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          now: () => clock,
+        );
+        addTearDown(other.dispose);
+        await other.write('k', bytes(100, 2));
+        expect(await backend.read('k'), bytes(100, 2));
+        expect(lost, isEmpty);
+        expect((await backend.head('k'))!.size, 100);
+      },
+    );
+
+    test(
+      "a read while another tab's rename is on its way is not taken for damage",
+      () async {
+        // Edge case E36: the other tab has committed its record (with its checksum)
+        // and not yet renamed its bytes, so the previous bytes are at the key under the
+        // new record. A backend that knows no checksum for the key reads it then.
+        await backend.write('k', bytes(100, 1));
+        final slow = FaultyDataStore(data);
+        final other = await ComposedBackend.open(
+          partition: 'files',
+          data: slow,
+          metadata: metadata,
+          now: () => clock,
+        );
+        addTearDown(other.dispose);
+        slow.holdPromote = Completer<void>();
+        final write = other.write('k', bytes(100, 2));
+        while ((await metadata.entry('files', 'k'))!.checksum !=
+            Checksum.of(bytes(100, 2))) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+        // A tab of its own: it leaves alone what another tab owes for less than a
+        // minute, instead of finishing it at its open.
+        final reader = await ComposedBackend.open(
+          partition: 'files',
+          data: data,
+          metadata: metadata,
+          staleAfter: const Duration(minutes: 1),
+          now: () => clock,
+        );
+        addTearDown(reader.dispose);
+        expect(await reader.read('k'), bytes(100, 1));
+        expect(lost, isEmpty);
+        slow.holdPromote!.complete();
+        await write;
+        expect(await backend.read('k'), bytes(100, 2));
+        expect((await backend.head('k'))!.size, 100);
       },
     );
   });

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:cellar/cellar.dart' show EvictionOrder, validateKey;
 import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/src/checksum.dart';
 import 'package:cellar_idb/src/journal.dart';
 import 'package:cellar_idb/src/repair_lock.dart';
 
@@ -66,6 +67,7 @@ class ComposedBackend
     required this._sweepEvery,
     required this._sweepPagesPerStep,
     required this._now,
+    required this._checkEveryRead,
     this._onError,
     this._onLost,
     this._onRepaired,
@@ -110,8 +112,14 @@ class ComposedBackend
   /// [reconcileSample] oldest records before it returns, which a purge of a cache folder
   /// takes first, and a step of the sweep runs in the background ([checked]).
   ///
+  /// **A checksum in each record.** A write sums its bytes (CRC-32) as they are staged,
+  /// and a whole read (`read`, `readStream`, the source of a `copy`) is checked
+  /// against it, once an object a session; with [checkEveryRead], at every whole read.
+  /// Bytes that are not the record's (a file torn by a power cut, or changed from
+  /// outside, even to the same size) throw a `CorruptedFileError`, and the object goes.
+  ///
   /// [onError] is told of what failed without failing a caller. [onLost] is told of a
-  /// record that was dropped because its file was gone.
+  /// record that was dropped because its file was gone, or its bytes damaged.
   static Future<ComposedBackend> open({
     required String partition,
     required DataStore data,
@@ -123,6 +131,7 @@ class ComposedBackend
     Duration sweepEvery = const Duration(days: 1),
     int sweepPagesPerStep = 5,
     bool checkOnOpen = true,
+    bool checkEveryRead = false,
     DateTime Function()? now,
     void Function(Object error, StackTrace stackTrace)? onError,
     void Function(String key)? onLost,
@@ -139,6 +148,7 @@ class ComposedBackend
       sweepEvery: sweepEvery,
       sweepPagesPerStep: sweepPagesPerStep,
       now: now ?? DateTime.now,
+      checkEveryRead: checkEveryRead,
       onError: onError,
       onLost: onLost,
       onRepaired: onRepaired,
@@ -292,6 +302,42 @@ class ComposedBackend
   /// Edge case E5 (docs/DESIGN.md, section 12); guarded by "a promotion that fails is
   /// done again by the next read".
   final Map<String, List<int>> _unsettled = {};
+
+  /// The checksum this backend last knew for each key it wrote or looked up lately
+  /// (null: the record has none), so that a whole read is checked without reading the
+  /// record, and whether the bytes at the key were checked already (or written) by this
+  /// backend. Only a hint: another tab may have written the key since, so a read that
+  /// disagrees with it reads the record again before anything is decided ([_check]).
+  /// The [_knownSums] keys used last, the oldest forgotten first.
+  final Map<String, ({int? checksum, bool checked})> _sums = {};
+  static const int _knownSums = 4096;
+
+  /// Whether every whole read is checked, not only the first of each object since this
+  /// backend opened (see [_isChecked]).
+  final bool _checkEveryRead;
+
+  /// Notes [checksum] as the record's, and whether this backend has [checked] the
+  /// bytes at the key against it. A checksum other than the one known means the key
+  /// was written elsewhere since, so its bytes are no longer the ones checked.
+  void _know(String key, int? checksum, {bool checked = false}) {
+    final before = _sums.remove(key);
+    final still =
+        before != null && before.checksum == checksum && before.checked;
+    _sums[key] = (checksum: checksum, checked: checked || still);
+    if (_sums.length > _knownSums) _sums.remove(_sums.keys.first);
+  }
+
+  /// Whether a whole read of [key] can skip the check: its bytes were checked, or
+  /// written, by this backend since it opened, and it knows of no write elsewhere.
+  ///
+  /// What a check finds is damage done while nothing was looking: a file torn by a
+  /// power cut, which only shows after a restart, or changed from outside. Checked once
+  /// an object a session, the cost is paid once (about 0.9 ms a MB here: 1 MB read in
+  /// 1.6 ms rather than 0.7) and not at every read of an image the screen shows again;
+  /// what it misses is a change from outside after the first read of a session, found
+  /// at the first read of the next. With `checkEveryRead`, every whole read is checked.
+  bool _isChecked(String key) =>
+      !_checkEveryRead && (_sums[key]?.checked ?? false);
 
   /// The staged objects this backend is in the middle of committing: never swept.
   /// Edge case E7 (docs/DESIGN.md, section 12): `reconcile` runs `recover` while writes
@@ -524,9 +570,21 @@ class ComposedBackend
   ]) async {
     checkNotDisposed();
     validateKey(key);
-    final staged = await _stage(() => _data.stageBytes(bytes));
+    final staging = _stage(() => _data.stageBytes(bytes))
+      // Awaited below, after the sum: a failure in between is not an uncaught error.
+      // (It is rethrown by that await.)
+      ..ignore();
+    // Summed while the bytes are being written, a slice at a time ([Checksum.ofInSlices]).
+    final checksum = await Checksum.ofInSlices(bytes);
+    final staged = await staging;
     options.onProgress?.call(bytes.length, bytes.length);
-    await _commit(key, staged, options.contentType, options.metadata);
+    await _commit(
+      key,
+      staged,
+      options.contentType,
+      options.metadata,
+      checksum: checksum,
+    );
   }
 
   @override
@@ -538,16 +596,32 @@ class ComposedBackend
     checkNotDisposed();
     validateKey(key);
     final onProgress = options.onProgress;
+    final checksum = Checksum();
     final staged = await _stage(
       () => _data.stage(
-        byteStream,
+        _summed(byteStream, checksum),
         onProgress: onProgress == null
             ? null
             : (written) => onProgress(written, null),
       ),
     );
-    await _commit(key, staged, options.contentType, options.metadata);
+    await _commit(
+      key,
+      staged,
+      options.contentType,
+      options.metadata,
+      checksum: checksum.value,
+    );
   }
+
+  /// [bytes] as they are, each chunk added to [checksum] as it passes.
+  static Stream<List<int>> _summed(
+    Stream<List<int>> bytes,
+    Checksum checksum,
+  ) => bytes.map((chunk) {
+    checksum.add(chunk);
+    return chunk;
+  });
 
   @override
   Future<void> importFile(
@@ -558,6 +632,9 @@ class ComposedBackend
   }) async {
     checkNotDisposed();
     validateKey(key);
+    // Not summed: the bytes do not pass through here (a move is a rename, a copy the
+    // system's), and reading a moved-in video again to sum it would cost a whole read.
+    // Its record has no checksum, and a read of it is not checked.
     final staged = await _stage(() => _data.stageFile(path, move: move));
     await _commit(
       key,
@@ -591,6 +668,7 @@ class ComposedBackend
     String? contentType,
     Map<String, String> callerMetadata, {
     String? giveBackTo,
+    int? checksum,
   }) async {
     try {
       final before = _listeners.isEmpty ? 0 : await _total();
@@ -606,6 +684,7 @@ class ComposedBackend
             metadata: callerMetadata,
           ),
           staged: staged.id,
+          checksum: checksum,
         );
       } catch (_) {
         // No record names the bytes: they are not an object, and never were.
@@ -616,6 +695,8 @@ class ComposedBackend
         }
         rethrow;
       }
+      // Bytes this backend wrote count as checked (with a checksum to check against).
+      _know(key, checksum, checked: checksum != null);
       final settled = await _afterCommit(key: key, note: note);
       if (settled.staged != staged.id) {
         // Another write, or a delete, of the key was committed before these bytes
@@ -624,7 +705,7 @@ class ComposedBackend
         // deletes and copies of a few keys, all at once".
         await _data.discardStaged(staged.id);
       } else if (!settled.moved) {
-        await _failIfLost(key, staged);
+        await _failIfLost(key, staged, checksum);
       }
       if (_listeners.isNotEmpty) await _tellGrowth(before);
     } finally {
@@ -644,12 +725,22 @@ class ComposedBackend
   /// its age, and takes one older than its grace for a leftover. Before this check the
   /// write was acknowledged with the previous bytes, or none, at the key. The key is
   /// compared by size, the one thing a rename cannot change: bytes of the same size at
-  /// the key are taken for these, so a loss is missed when the previous object had the
-  /// same size. Found by a scenario seed; guarded by "a write whose staged bytes another
-  /// process removed fails, and leaves nothing at the key".
-  Future<void> _failIfLost(String key, StagedObject staged) async {
+  /// the key are summed when this write's were ([checksum]), so they are told from these
+  /// exactly; with no checksum (an import), bytes of the same size are taken for these,
+  /// and a loss is missed when the previous object had the same size. Found by a
+  /// scenario seed; guarded by "a write whose staged bytes another process removed
+  /// fails, and leaves nothing at the key" and "... even when the previous object had
+  /// the same size".
+  Future<void> _failIfLost(
+    String key,
+    StagedObject staged,
+    int? checksum,
+  ) async {
     final landed = await _data.stat(key);
-    if (landed != null && landed.size == staged.size) return;
+    if (landed != null && landed.size == staged.size) {
+      // A rare path (another settle got there first), so the bytes may be read whole.
+      if (checksum == null || await _sumOfFile(key) == checksum) return;
+    }
     final lost = await _inOrder(() async {
       final entry = await _metadata.entry(partition, key);
       // Another write, or a delete, of the key since: the key is that one's now.
@@ -673,12 +764,14 @@ class ComposedBackend
   Stream<List<int>> readStream(String key) async* {
     checkNotDisposed();
     await _ready(key);
+    final checksum = _isChecked(key) ? null : Checksum();
     try {
       // Not `yield*`: that hands the stream's error to the listener without this
       // function ever seeing it, so a lost file's record was never dropped. Edge case
       // E6 (docs/DESIGN.md, section 12); guarded by "a stream read that finds no file
       // does the same".
       await for (final chunk in _data.readStream(key)) {
+        checksum?.add(chunk);
         yield chunk;
       }
     } on FileNotFoundError {
@@ -686,10 +779,18 @@ class ComposedBackend
       rethrow;
     }
     _noteUse(key);
+    // Read whole: checked, and a damaged object fails the stream at its end, after the
+    // bytes (a stream cannot take them back).
+    if (checksum != null) await _check(key, checksum.value);
   }
 
+  /// A whole read, checked against the record's checksum ([_check]).
   @override
-  Future<Uint8List> read(String key) => _reading(key, () => _data.read(key));
+  Future<Uint8List> read(String key) async {
+    final bytes = await _reading(key, () => _data.read(key));
+    if (!_isChecked(key)) await _check(key, await Checksum.ofInSlices(bytes));
+    return bytes;
+  }
 
   @override
   Future<Uint8List> readRange(
@@ -763,6 +864,96 @@ class ComposedBackend
     }
   }
 
+  /// Checks a whole read of [key], whose bytes sum to [checksum], against the record's
+  /// checksum: what this backend knows of it ([_sums]), or else the record. A read
+  /// that agrees, or of a record with no checksum, passes. One that disagrees is
+  /// looked at again before anything is decided ([_dropIfDamaged]); damaged bytes
+  /// throw [CorruptedFileError], and their object goes.
+  ///
+  /// What it finds that nothing else does: a file torn by a power cut, or changed from
+  /// outside to other bytes, even of the same size (a repair compares sizes only).
+  Future<void> _check(String key, int checksum) async {
+    final int? expected;
+    final known = _sums[key];
+    if (known != null) {
+      expected = known.checksum;
+    } else {
+      final entry = await _metadata.entry(partition, key);
+      if (entry == null) return;
+      expected = entry.checksum;
+      _know(key, expected);
+    }
+    if (expected == null) return;
+    if (expected == checksum) {
+      _know(key, expected, checked: true);
+      return;
+    }
+    if (await _dropIfDamaged(key, checksum)) throw CorruptedFileError(key);
+  }
+
+  /// A whole read of [key] summed to [checksum], which is not what this backend knew.
+  /// Decides, in turn with this backend's file operations, whether the bytes are
+  /// damaged; if they are, deletes the file and then the record (a crash between
+  /// leaves a record with no file, which the next read drops, never damaged bytes a
+  /// repair would take for an object), tells `onLost`, and returns true.
+  ///
+  /// Edge case E36 (docs/DESIGN.md, section 12): a disagreement is not enough. What
+  /// this backend knew may be stale (another tab wrote the key since), and another
+  /// tab's write may have committed its record and not yet renamed its bytes, so the
+  /// previous bytes are at the key under the new record. Judged on the hint alone, a
+  /// good object, or another tab's write in flight, was deleted. So the record is read
+  /// again, a rename on its way leaves it alone, and the file is summed again as it is
+  /// now. Found writing the checksum against the cases of E34; guarded by "a read that
+  /// disagrees with a checksum another tab has replaced is not taken for damage" and
+  /// "a read while another tab's rename is on its way is not taken for damage".
+  Future<bool> _dropIfDamaged(String key, int checksum) async {
+    try {
+      final damaged = await _inOrder(() async {
+        final entry = await _metadata.entry(partition, key);
+        if (entry == null) {
+          _sums.remove(key);
+          return false;
+        }
+        final expected = entry.checksum;
+        _know(key, expected, checked: expected == checksum);
+        if (expected == null || expected == checksum) return false;
+        final staged = entry.staged;
+        if (staged != null) {
+          // (A statement of its own, not `staged != null && await …`: edge case E10.)
+          final waiting = await _data.isStaged(staged);
+          if (waiting) return false;
+        }
+        final now = await _sumOfFile(key);
+        // Gone (a read's look for a lost file deals with that), or a rename landed
+        // since the read: the bytes at the key are the record's.
+        if (now == null || now == expected) return false;
+        await _data.delete(key);
+        await _metadata.removeIfUnchanged(partition, key, entry);
+        _sums.remove(key);
+        return true;
+      });
+      if (damaged) _onLost?.call(key);
+      return damaged;
+    } catch (error, stackTrace) {
+      _onError?.call(error, stackTrace);
+      return false;
+    }
+  }
+
+  /// The checksum of the file at [key] as it is now, read as a stream (it may be large),
+  /// or null when there is no file.
+  Future<int?> _sumOfFile(String key) async {
+    final checksum = Checksum();
+    try {
+      await for (final chunk in _data.readStream(key)) {
+        checksum.add(chunk);
+      }
+    } on FileNotFoundError {
+      return null;
+    }
+    return checksum.value;
+  }
+
   /// Notes a use of [key], without waiting for it: a read does not wait for, or fail
   /// on, the record of itself.
   void _noteUse(String key) {
@@ -774,8 +965,12 @@ class ComposedBackend
   @override
   Future<ObjectInfo?> head(String key) async {
     checkNotDisposed();
-    final info = await _metadata.get(partition, key);
-    if (info != null || !_recoveryPending) return info;
+    final entry = await _metadata.entry(partition, key);
+    if (entry != null) {
+      _know(key, entry.checksum);
+      return entry.info;
+    }
+    if (!_recoveryPending) return null;
     // No record, and the repair has not finished: the record may be one that was
     // lost with the database. If the file is there, its record is made now, and the
     // caller is not told that an object it has is missing. Edge case E18 (docs/DESIGN.md,
@@ -784,7 +979,9 @@ class ComposedBackend
     final file = await _data.stat(key);
     if (file == null) return null;
     await _metadata.adopt(partition, file);
-    return _metadata.get(partition, key);
+    final adopted = await _metadata.entry(partition, key);
+    if (adopted != null) _know(key, adopted.checksum);
+    return adopted?.info;
   }
 
   @override
@@ -838,6 +1035,7 @@ class ComposedBackend
   Future<void> delete(String key) async {
     checkNotDisposed();
     final note = await _metadata.removeLogged(partition, key);
+    _sums.remove(key);
     await _afterCommit(key: key, note: note);
   }
 
@@ -845,6 +1043,7 @@ class ComposedBackend
   Future<void> deletePrefix(String prefix) async {
     checkNotDisposed();
     final note = await _metadata.removePrefixLogged(partition, prefix);
+    _sums.removeWhere((key, _) => key.startsWith(prefix));
     await _afterCommit(prefix: prefix, note: note);
   }
 
@@ -858,11 +1057,22 @@ class ComposedBackend
     if (info == null) throw FileNotFoundError(sourceKey);
     if (sourceKey == destKey) return;
     await _ready(sourceKey);
-    final staged = await _stage(() => _data.stage(_data.readStream(sourceKey)));
+    final checksum = Checksum();
+    final staged = await _stage(
+      () => _data.stage(_summed(_data.readStream(sourceKey), checksum)),
+    );
+    try {
+      // The source was read whole: a damaged one is not copied.
+      if (!_isChecked(sourceKey)) await _check(sourceKey, checksum.value);
+    } catch (_) {
+      _committing.remove(staged.id);
+      await _data.discardStaged(staged.id);
+      rethrow;
+    }
     await _commit(destKey, staged, info.contentType, {
       for (final entry in info.metadata.entries)
         if (!_useKeys.contains(entry.key)) entry.key: entry.value,
-    });
+    }, checksum: checksum.value);
   }
 
   /// Clears the notes of the operations that have finished, now and not in a moment:
@@ -1057,6 +1267,7 @@ class ComposedBackend
   @override
   Future<void> forget(String key) async {
     checkNotDisposed();
+    _sums.remove(key);
     await _metadata.remove(partition, key);
   }
 }

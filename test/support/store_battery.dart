@@ -1037,6 +1037,117 @@ void runStoreBattery(Engine engine) {
       );
     });
 
+    group('the checksum and group commit', () {
+      test(
+        'a record keeps the checksum it was committed with, through a change of its metadata',
+        () async {
+          await store.commitStaged(
+            'files',
+            info('k', size: 3),
+            staged: 's1',
+            checksum: 0x12345678,
+          );
+          expect((await store.entry('files', 'k'))!.checksum, 0x12345678);
+          await store.replaceMetadata('files', 'k', metadata: {'a': 'b'});
+          expect((await store.entry('files', 'k'))!.checksum, 0x12345678);
+          await store.commitStaged('files', info('n', size: 3), staged: 's2');
+          expect((await store.entry('files', 'n'))!.checksum, isNull);
+        },
+      );
+
+      test(
+        'a repair that finds a file of another size drops the checksum, which was of other bytes',
+        () async {
+          await store.repair('files', Stream.fromIterable(const []));
+          await store.commitStaged(
+            'files',
+            info('k', size: 3),
+            staged: 's1',
+            checksum: 7,
+          );
+          await store.clearOperations([
+            for (final o in await store.owedOperations('files')) o.id,
+          ]);
+          await store.markRepairNeeded('files');
+          await store.repair(
+            'files',
+            Stream.fromIterable([
+              DataEntry(key: 'k', size: 5, modified: at(9)),
+            ]),
+          );
+          final entry = (await store.entry('files', 'k'))!;
+          expect(entry.info.size, 5);
+          expect(entry.checksum, isNull);
+        },
+      );
+
+      test(
+        'a record a repair makes takes its checksum from the snapshot, for the same write only',
+        () async {
+          SnapshotRecord taken(String key, int size, int written, int sum) =>
+              SnapshotRecord(
+                partition: 'files',
+                key: key,
+                size: size,
+                lastModified: at(written).microsecondsSinceEpoch,
+                checksum: sum,
+              );
+          store.snapshotSource = () async => _Snapshot({
+            'a': taken('a', 3, 0, 41),
+            'b': taken('b', 3, 0, 42),
+            // A later write of the same length: another object.
+            'c': taken('c', 3, 0, 43),
+          });
+          await store.repair(
+            'files',
+            Stream.fromIterable([
+              DataEntry(key: 'a', size: 3, modified: at(0)),
+              DataEntry(key: 'b', size: 4, modified: at(0)),
+              DataEntry(key: 'c', size: 3, modified: at(60)),
+            ]),
+          );
+          expect((await store.entry('files', 'a'))!.checksum, 41);
+          expect((await store.entry('files', 'b'))!.checksum, isNull);
+          expect((await store.entry('files', 'c'))!.checksum, isNull);
+        },
+      );
+
+      test(
+        'writes and removals that arrive together each get their own note, and two of one key come out as one after the other',
+        () async {
+          await store.commitStaged('files', info('c', size: 7), staged: 's0');
+          final notes = await Future.wait([
+            store.commitStaged('files', info('a', size: 3), staged: 's1'),
+            store.commitStaged('files', info('b', size: 4), staged: 's2'),
+            store.commitStaged('files', info('a', size: 5), staged: 's3'),
+            store.removeLogged('files', 'c'),
+            store.removeLogged('files', 'missing'),
+          ]);
+          expect(notes.toSet(), hasLength(5));
+          expect((await store.entry('files', 'a'))!.staged, 's3');
+          expect((await store.get('files', 'a'))!.size, 5);
+          expect(await store.get('files', 'c'), isNull);
+          expect(await store.totalBytes(partition: 'files'), 9);
+          expect(await store.count('files'), 2);
+          final owed = await store.owedOperations('files');
+          expect(
+            [for (final o in owed) o.key],
+            ['c', 'a', 'b', 'a', 'c', 'missing'],
+          );
+        },
+      );
+
+      test('reads that arrive together each get their own record', () async {
+        for (var i = 0; i < 5; i++) {
+          await store.commit('files', info('k$i', size: i + 1));
+        }
+        final found = await Future.wait([
+          for (var i = 0; i < 6; i++) store.entry('files', 'k$i'),
+        ]);
+        expect([for (final e in found) e?.info.size], [1, 2, 3, 4, 5, null]);
+      });
+    });
+
     group('repair, in pages, that takes up where it stopped', () {
       String key(int i) => 'k${i.toString().padLeft(5, '0')}';
       List<DataEntry> files(int n) => [
@@ -1514,4 +1625,14 @@ void runStoreBattery(Engine engine) {
       );
     });
   }
+}
+
+/// A snapshot of a few records, by key.
+class _Snapshot implements SnapshotLookup {
+  _Snapshot(this._records);
+
+  final Map<String, SnapshotRecord> _records;
+
+  @override
+  SnapshotRecord? recordOf(String partition, String key) => _records[key];
 }

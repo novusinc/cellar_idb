@@ -42,7 +42,7 @@ class OwedOperation {
 /// A record, and the staged object its bytes are promoted from.
 class JournalEntry {
   /// An entry.
-  const JournalEntry(this.info, this.staged);
+  const JournalEntry(this.info, this.staged, {this.checksum});
 
   /// The record.
   final ObjectInfo info;
@@ -51,6 +51,11 @@ class JournalEntry {
   /// bytes were already at the key (a record made by a repair). After the promotion
   /// the id stays, and names nothing that is staged any more.
   final String? staged;
+
+  /// The CRC-32 of the bytes (`Checksum`), or null when they were not summed: a file
+  /// moved or copied in by path, a record a repair made with no snapshot of it, or one
+  /// whose file a repair found at another size.
+  final int? checksum;
 }
 
 /// A [FileMetadataStore] that is also the journal of the file operations its records
@@ -72,16 +77,21 @@ class JournalEntry {
 /// record has its file and every file has its record.
 abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// Writes [info] as the record of its key in [partition], naming [staged] as the
-  /// staged object that holds its bytes; updates the partition's total; and notes that
-  /// the key's file is owed. One transaction. Returns the note's id.
+  /// staged object that holds its bytes and [checksum] as their CRC-32, if they were
+  /// summed; updates the partition's total; and notes that the key's file is owed. In
+  /// one transaction, which may be shared with other writes and removals that arrive
+  /// at the same moment (group commit): all of them are committed, or none. Returns the
+  /// note's id.
   Future<int> commitStaged(
     String partition,
     ObjectInfo info, {
     required String staged,
+    int? checksum,
   });
 
   /// Removes the record of [key] in [partition], if there is one, takes its size off
-  /// the total, and notes that the key's file is owed. One transaction. Returns the
+  /// the total, and notes that the key's file is owed. One transaction, which may be
+  /// shared as [commitStaged]'s is. Returns the
   /// note's id. The note is written even with no record: a file may be at the key with
   /// none (put there from outside, or one whose record a repair has not brought back
   /// yet), and after a delete nothing is at the key.

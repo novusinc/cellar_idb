@@ -138,7 +138,9 @@ class Model {
     outside.add(key);
   }
 
-  /// [key] was seen to hold [value], with nothing in flight: it is that now.
+  /// [key] was seen to hold [value], with nothing in flight: it is that now. A key
+  /// changed from outside may still be found damaged at a later session's first read,
+  /// which drops it: until the cache writes or deletes it again, it may also be absent.
   void saw(String key, int? value) {
     _tell(key, 'read $value');
     expect(
@@ -148,7 +150,7 @@ class Model {
           '$key read as $value; its history:\n  '
           '${history[key]?.join('\n  ')}',
     );
-    allowed[key] = {value};
+    allowed[key] = outside.contains(key) ? {value, null} : {value};
   }
 }
 
@@ -428,6 +430,24 @@ Future<String> betweenSessions(
     }
     return '${added.length} files appeared with no record';
   }
+  if (roll < 52) {
+    // Files changed from outside to other bytes of the same size (a disk fault, a
+    // tool): only a checksum can tell.
+    final present = [
+      for (final entry in model.allowed.entries)
+        if (entry.value.length == 1 &&
+            entry.value.single != null &&
+            !model.outside.contains(entry.key))
+          entry.key,
+    ]..shuffle(random);
+    final damaged = <String>[];
+    for (final key in present.take(1 + random.nextInt(10))) {
+      if (await damage(files, model, key, 'the OS damaged its file')) {
+        damaged.add(key);
+      }
+    }
+    return '${damaged.length} files damaged';
+  }
   return 'nothing happened while it was closed';
 }
 
@@ -665,6 +685,9 @@ Future<void> operate(
         model.saw(key, versionOf(await backend.read(key)));
       } on FileNotFoundError {
         model.saw(key, null);
+      } on CorruptedFileError {
+        // Bytes that are not the record's (damaged from outside): the object went.
+        model.saw(key, null);
       }
     } else if (roll < 61) {
       final known = model.of(key);
@@ -717,8 +740,12 @@ Future<void> operate(
       if (model.outside.contains(key)) return;
       await backend.updateMetadata(key, metadata: {'note': 'changed'});
     } else {
-      // A file removed from outside while the application runs.
+      // A file removed, or damaged, from outside while the application runs.
       if (model.of(key).length != 1) return;
+      if (random.nextBool()) {
+        await damage(tab.data.inner, model, key, 'damaged while running');
+        return;
+      }
       await tab.data.inner.delete(key);
       model.changedOutside(key, {null}, 'removed while running');
     }
@@ -797,6 +824,8 @@ Future<void> verifyKeys(
       seen = versionOf(await backend.read(key));
     } on FileNotFoundError {
       seen = null;
+    } on CorruptedFileError {
+      seen = null;
     }
     if (!model.of(key).contains(seen) && store != null && files != null) {
       // Before the model fails: what is on the disk, and what the record says.
@@ -832,4 +861,28 @@ Future<String> _whose(ScenarioPlatform platform, Model model, String id) async {
         if (line.endsWith(' $v')) '${entry.key}: $line',
   ];
   return 'version $v: $told';
+}
+
+/// Changes the file at [key] from outside to another version of the same size, if the
+/// model knows one version is there and no other is on its way. A read of it then
+/// fails as damaged and the object goes (the record has a checksum), or returns the
+/// new bytes (it has none: an import, a record a repair made). Returns whether it did.
+Future<bool> damage(
+  DataStore files,
+  Model model,
+  String key,
+  String what,
+) async {
+  final known = model.of(key);
+  if (known.length != 1 ||
+      known.single == null ||
+      model.outside.contains(key)) {
+    return false;
+  }
+  final v = known.single!;
+  // The same size (sizeOf is 8 + v % 61), another version, used by nothing else.
+  final other = v + 61 * 1000000;
+  await files.write(key, content(other));
+  model.changedOutside(key, {null, other}, what);
+  return true;
 }

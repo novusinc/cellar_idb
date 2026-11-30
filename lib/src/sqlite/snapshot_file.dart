@@ -154,6 +154,8 @@ class MetadataSnapshotter {
           },
           lastAccessed: json['lastAccessed'] as int?,
           accessCount: (json['accessCount'] as int?) ?? 0,
+          lastModified: json['lastModified'] as int?,
+          checksum: json['checksum'] as int?,
         );
         byKey['${record.partition}\u0000${record.key}'] = record;
       }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart';
+import 'package:cellar_idb/src/grouped.dart';
 import 'package:cellar_idb/src/journal.dart';
 import 'package:cellar_idb/src/snapshot_lookup.dart';
 import 'package:idb_shim/idb_shim.dart';
@@ -264,12 +265,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   // ── Records ────────────────────────────────────────────────────────────────
 
   @override
-  Future<ObjectInfo?> get(String partition, String key) async {
-    final txn = _database.transaction(recordsStore, idbModeReadOnly);
-    final raw = await txn.objectStore(recordsStore).getObject([partition, key]);
-    await txn.completed;
-    return raw == null ? null : _toInfo(_asMap(raw));
-  }
+  Future<ObjectInfo?> get(String partition, String key) async =>
+      (await entry(partition, key))?.info;
 
   @override
   Future<List<ObjectInfo>> list(String partition, String prefix) async {
@@ -386,49 +383,107 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     String partition,
     ObjectInfo info, {
     required String staged,
-  }) async {
-    final txn = _database.transaction(_journalStores, idbModeReadWrite);
-    final records = txn.objectStore(recordsStore);
-    final previous = await records.getObject([partition, info.key]);
-    await records.put(_toRecord(partition, info, staged: staged));
-    await _addToTotals(
-      txn,
+    int? checksum,
+  }) => _writes.add(
+    _JournalWrite(
       partition,
-      bytes:
-          info.size - (previous == null ? 0 : _asMap(previous)['size'] as int),
-      count: previous == null ? 1 : 0,
-    );
-    final id = await _note(txn, partition, key: info.key);
-    await txn.completed;
-    return id;
-  }
+      info.key,
+      info,
+      staged: staged,
+      checksum: checksum,
+    ),
+  );
 
   @override
-  Future<int> removeLogged(String partition, String key) async {
+  Future<int> removeLogged(String partition, String key) =>
+      _writes.add(_JournalWrite(partition, key, null));
+
+  /// Group commit: the record writes and removals that arrive while one is being
+  /// committed wait for it, and then go together in one transaction, so a burst of
+  /// writes (a screen of thumbnails arriving) shares the transaction's fixed cost (its
+  /// begin and commit, a flush of the disk, the partition's total, the repair row)
+  /// instead of paying it each. One that arrives with nothing in hand is committed at
+  /// once: a write alone waits for nothing. Measured over SQLite on a Mac, a burst of 50
+  /// writes of 1 KB (`tool/bench_write_path.dart`): see `docs/DESIGN.md`, section 9.
+  late final Grouped<_JournalWrite, int> _writes = Grouped(
+    _commitGroup,
+    // One that cannot be committed would take the others in its transaction down with
+    // it: each is then committed alone, so only it fails.
+    eachAloneOnFailure: true,
+  );
+
+  /// Commits [group] in one transaction, in order, and returns each one's note.
+  ///
+  /// Each write reads the record it replaces inside the transaction, after the writes
+  /// before it in the group, so two writes of one key in one group come out as they
+  /// would one after the other. The totals of each partition are written once, with
+  /// what the whole group changed; the repair row is read once a partition.
+  Future<List<int>> _commitGroup(List<_JournalWrite> group) async {
     final txn = _database.transaction(_journalStores, idbModeReadWrite);
     final records = txn.objectStore(recordsStore);
-    final previous = await records.getObject([partition, key]);
-    if (previous != null) {
-      await records.delete([partition, key]);
+    final operations = txn.objectStore(operationsStore);
+    final repairs = txn.objectStore(repairsStore);
+    final rows = <String, Map<String, Object?>?>{};
+    final bytes = <String, int>{};
+    final counts = <String, int>{};
+    final notes = <int>[];
+    for (final write in group) {
+      final partition = write.partition;
+      final raw = await records.getObject([partition, write.key]);
+      final previous = raw == null ? null : _asMap(raw);
+      var size = -((previous?['size'] as int?) ?? 0);
+      var count = previous == null ? 0 : -1;
+      final info = write.info;
+      if (info != null) {
+        final record = _toRecord(
+          partition,
+          info,
+          staged: write.staged,
+          checksum: write.checksum,
+        );
+        await records.put(record);
+        size += info.size;
+        count += 1;
+      } else if (previous != null) {
+        await records.delete([partition, write.key]);
+      }
+      bytes[partition] = (bytes[partition] ?? 0) + size;
+      counts[partition] = (counts[partition] ?? 0) + count;
+      // Edge case E17 (docs/DESIGN.md, section 12), for a removal: found twice, by the
+      // scenario tests' model (a delete of an object whose record a repair had not
+      // brought back yet was undone by the walk) and by a scenario seed (a delete of a
+      // key holding a file put there from outside left the file, and a read still
+      // returned it). Guarded by "a delete of a key whose record is not back yet
+      // deletes its file too" and "a delete of a key with a file put there from
+      // outside, and no record, removes the file". With no record the note is written
+      // all the same: a file may be at the key with no record (put there from outside,
+      // or one whose record a repair has not brought back yet), and after a delete
+      // nothing is at the key.
+      notes.add(
+        await operations.add({
+              'partition': partition,
+              'key': write.key,
+              'at': _now().toUtc().microsecondsSinceEpoch,
+            })
+            as int,
+      );
+      final row = rows.containsKey(partition)
+          ? rows[partition]
+          : rows[partition] = await _repairRow(repairs, partition);
+      if (row?['done'] != true) {
+        await _noteChanged(txn, partition, row, key: write.key);
+      }
+    }
+    for (final partition in bytes.keys) {
       await _addToTotals(
         txn,
         partition,
-        bytes: -(_asMap(previous)['size'] as int),
-        count: -1,
+        bytes: bytes[partition]!,
+        count: counts[partition]!,
       );
     }
-    // Edge case E17 (docs/DESIGN.md, section 12). Found twice: by the scenario tests'
-    // model (a delete of an object whose record a repair had not brought back yet was
-    // undone by the walk) and by a scenario seed (a delete of a key holding a file put
-    // there from outside left the file, and a read still returned it). Guarded by "a
-    // delete of a key whose record is not back yet deletes its file too" and "a delete
-    // of a key with a file put there from outside, and no record, removes the file".
-    // With no record the note is written all the same: a file may be at the key
-    // with no record (put there from outside, or one whose record a repair has not
-    // brought back yet), and after a delete nothing is at the key.
-    final id = await _note(txn, partition, key: key);
     await txn.completed;
-    return id;
+    return notes;
   }
 
   @override
@@ -478,11 +533,19 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     String? key,
     String? prefix,
   }) async {
-    final raw = await txn.objectStore(repairsStore).getObject(partition);
-    final row = raw == null ? null : _asMap(raw);
+    final row = await _repairRow(txn.objectStore(repairsStore), partition);
     if (row?['done'] != true) {
       await _noteChanged(txn, partition, row, key: key, prefix: prefix);
     }
+  }
+
+  /// The repair row of [partition] in [repairs], or null when it has none.
+  Future<Map<String, Object?>?> _repairRow(
+    ObjectStore repairs,
+    String partition,
+  ) async {
+    final raw = await repairs.getObject(partition);
+    return raw == null ? null : _asMap(raw);
   }
 
   /// Notes, inside [txn], that the cache changed [key] of [partition], or everything
@@ -530,15 +593,31 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       prefix! as String,
   ];
 
+  /// The record of [key], read with the other reads of one record that arrive while
+  /// one is being read: one transaction for all of them ([_GroupedReads]).
   @override
-  Future<JournalEntry?> entry(String partition, String key) async {
+  Future<JournalEntry?> entry(String partition, String key) =>
+      _reads.add((partition, key));
+
+  late final Grouped<(String, String), JournalEntry?> _reads = Grouped((
+    reads,
+  ) async {
     final txn = _database.transaction(recordsStore, idbModeReadOnly);
-    final raw = await txn.objectStore(recordsStore).getObject([partition, key]);
+    final records = txn.objectStore(recordsStore);
+    final found = <JournalEntry?>[];
+    for (final (partition, key) in reads) {
+      final raw = await records.getObject([partition, key]);
+      found.add(raw == null ? null : _toEntry(_asMap(raw)));
+    }
     await txn.completed;
-    if (raw == null) return null;
-    final record = _asMap(raw);
-    return JournalEntry(_toInfo(record), record['staged'] as String?);
-  }
+    return found;
+  }, eachAloneOnFailure: false);
+
+  JournalEntry _toEntry(Map<String, Object?> record) => JournalEntry(
+    _toInfo(record),
+    record['staged'] as String?,
+    checksum: record['checksum'] as int?,
+  );
 
   @override
   Future<bool> removeIfUnchanged(
@@ -1009,6 +1088,16 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   ) {
     final before = snapshot?.recordOf(partition, file.key);
     final same = before != null && before.size == file.size;
+    // The checksum only for the same write: the same size and the same time. Edge case
+    // E37 (docs/DESIGN.md, section 12): taken for a file of the same size, it was the
+    // checksum of an earlier write that happened to be as long, so a good object was
+    // judged damaged at its next read and deleted. The content type and the caller's
+    // metadata are still taken by size: wrong, they mislead; they delete nothing.
+    // Found by a scenario seed after a lost database; guarded by "a record a repair
+    // makes takes its checksum from the snapshot, for the same write only".
+    final sameWrite =
+        same &&
+        before.lastModified == file.modified.toUtc().microsecondsSinceEpoch;
     return _toRecord(
       partition,
       ObjectInfo(
@@ -1026,6 +1115,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
               }
             : const {},
       ),
+      // The same object, so the same bytes: a whole read can check them again.
+      checksum: sameWrite ? before.checksum : null,
     )..['restored'] = same;
   }
 
@@ -1312,7 +1403,9 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
             final record = Map<String, Object?>.of(_asMap(raw));
             final size = record['size']! as int;
             if (size != file.size) {
-              // The bytes are the truth about size and time.
+              // The bytes are the truth about size and time; the checksum was of other
+              // bytes, and nothing has summed these.
+              record.remove('checksum');
               record['size'] = file.size;
               record['lastModified'] = file.modified
                   .toUtc()
@@ -1481,6 +1574,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     String partition,
     ObjectInfo info, {
     String? staged,
+    int? checksum,
   }) {
     final metadata = Map<String, String>.of(info.metadata);
     final accessedAt = int.tryParse(metadata.remove(_accessedAtKey) ?? '');
@@ -1497,6 +1591,8 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     if (contentType != null) record['contentType'] = contentType;
     // The staged object that holds the bytes until it is promoted to the key.
     if (staged != null) record['staged'] = staged;
+    // The CRC-32 of the bytes, when they passed through to be summed (`Checksum`).
+    if (checksum != null) record['checksum'] = checksum;
     _setUse(record, accessedAt, accessCount);
     return record;
   }
@@ -1645,4 +1741,28 @@ class _RecordPages {
     }
     return _page[_index++];
   }
+}
+
+/// A record to write, or a removal, waiting for its group's transaction
+/// (`IdbFileMetadataStore._commitGroup`).
+class _JournalWrite {
+  _JournalWrite(
+    this.partition,
+    this.key,
+    this.info, {
+    this.staged,
+    this.checksum,
+  });
+
+  final String partition;
+  final String key;
+
+  /// The record to write, or null to remove the key's.
+  final ObjectInfo? info;
+
+  /// The staged object the record names, for a write.
+  final String? staged;
+
+  /// The CRC-32 of the bytes, for a write whose bytes were summed.
+  final int? checksum;
 }

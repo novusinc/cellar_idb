@@ -135,9 +135,15 @@ class DyingMetadataStore implements JournaledMetadataStore {
     String partition,
     ObjectInfo info, {
     required String staged,
+    int? checksum,
   }) => _alive(() async {
     await holdCommit?.future;
-    return inner.commitStaged(partition, info, staged: staged);
+    return inner.commitStaged(
+      partition,
+      info,
+      staged: staged,
+      checksum: checksum,
+    );
   });
 
   @override

@@ -10,6 +10,8 @@ class SnapshotRecord {
     this.metadata = const {},
     this.lastAccessed,
     this.accessCount = 0,
+    this.lastModified,
+    this.checksum,
   });
 
   /// The partition the object is in.
@@ -33,6 +35,13 @@ class SnapshotRecord {
 
   /// How many times it was read.
   final int accessCount;
+
+  /// When its bytes were written, in microseconds since the epoch: with [size], which
+  /// write of the object this is.
+  final int? lastModified;
+
+  /// The CRC-32 of its bytes, if they were summed (`Checksum`).
+  final int? checksum;
 }
 
 /// A snapshot, as far as a repair needs to look things up in it.
