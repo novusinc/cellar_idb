@@ -96,11 +96,14 @@ writes, overwrites and deletes) leaves the database whole and the files in sync 
 
 ## Pins
 
-`pubspec.yaml` pins `cellar` and `idb_sqflite` by git commit, both our forks. The fork of
+`pubspec.yaml` pins `cellar` and `idb_sqflite` by git commit, both our forks, and
+`cellar_test` (the conformance battery) by the same commit as `cellar`. The fork of
 `idb_sqflite` makes a range of a composite key one index seek on SQLite 3.15 and later
 (upstream sorts the whole range: 0.4 ms per thousand entries, 1.3 s at 1,000,000);
 [the write-up](https://github.com/novusinc/novus/blob/dev/github_issues/idb-sqflite-composite-range-query.md)
-has the measurements. When the pin moves, `metadataFormat` moves with it (a test checks), and
+has the measurements. It also looks at the database's version once a transaction, not
+once a store, and writes a record's index rows in one batch: a write makes 15 calls to
+sqflite, not 21. When the pin moves, `metadataFormat` moves with it (a test checks), and
 `tool/make_fixture.dart` writes a fixture for the new one; `test/fixtures_test.dart` opens
 every fixture with today's code.
 

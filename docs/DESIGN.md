@@ -682,8 +682,10 @@ to measure first.
   for a lookup to succeed. The factory is the application's to pass: `sqflite_common_ffi`
   also runs on iOS and Android (SQLite through `dart:ffi`, each call a message to a
   background isolate, no platform channel), and is the one to measure against it.
-- **The folder flushes and the Windows rename are in fork PRs (#35, #34)** that this
-  package's pin includes; until they merge upstream, they are ours to keep.
+- **The folder flushes, the Windows rename and the ordered listing are in our fork of
+  cellar** (pull requests #32 to #37, merged into its `novus` branch, which this
+  package's pin names by commit). Nothing has been offered to the cellar maintainer, so
+  they are ours to keep up with upstream.
 - **In a browser, OPFS's `move()` is not promised to be atomic**, and has no flush; the
   journal is what keeps a key right after a crash.
 - **The partition's folder's names are in memory during a walk** (section 6): 50,000 names
@@ -700,8 +702,9 @@ to measure first.
   write; a change from outside after an object's first whole read of a session is found at
   the next. Which of the application's reads are whole matters: an image shown from a path
   (`materialize`) is not checked.
-- **The `idb_sqflite` changes are in a fork pull request** (novusinc/idb_sqflite#3); until
-  it merges, this package's pin is the one before it, and a write makes 21 calls, not 15.
+- **The `idb_sqflite` changes are in our fork** (novusinc/idb_sqflite #1 to #3, merged),
+  which this package pins by commit: with them a write makes 15 calls to sqflite, not 21.
+  Nothing has been offered to its maintainer, so they are ours to keep up with upstream.
 - **Another tab knows a staging under way only by its age.** One that takes longer than
   the grace (a minute, or `staleAfter`) can be taken for a leftover, and its write fails
   (edge case E35) rather than being acknowledged. Whether each platform's file locks
@@ -914,3 +917,4 @@ until it did not.
 | E36 | A whole read disagreed with the checksum this backend knew, and the object was judged damaged on that alone: what it knew was stale (another tab wrote the key since), or another tab's record was committed and its rename not done yet (the previous bytes at the key under the new record), and a good object, or a write in flight, was deleted | `ComposedBackend._dropIfDamaged` (the record read again, a rename on its way left alone, the file summed again) | writing the checksum against the cases of E34 | "a read that disagrees with a checksum another tab has replaced is not taken for damage"; "a read while another tab's rename is on its way is not taken for damage" |
 | E37 | A record a repair made took the snapshot's checksum for a file of the same size, which held a later write that happened to be as long: a good object was judged damaged at its next read, and deleted | `IdbFileMetadataStore._adopted` (the checksum only for the same size and the same time) | a scenario seed after a lost database | "a record a repair makes takes its checksum from the snapshot, for the same write only" |
 | E38 | A sweep found a file of another size than its record's summed bytes, took the file's size as it does for any record, dropped the checksum with it, and the torn bytes were read back as the object | `IdbFileMetadataStore._repair` (the record dropped with a note), `ComposedBackend._settleDamaged` (the file deleted through the journal) | the sweep coming to run at every open | "a sweep takes a file of another size than its summed bytes for damage: the object goes"; "a repair that finds a file of another size than its summed bytes drops the record, with a note, and says so" |
+| E39 | `repaired` returned at once for a sweep that a timed pass (or the open) had asked for and not yet begun, which is its first moments: it reads where the last one stood, and marks the partition. A caller that waited for it then read the records and the totals while the sweep dropped a record between the two reads: a total one record short of its records | `ComposedBackend.repaired` (also waits for the sweep asked for, `_checking`) | a scenario seed (25, in about one run of six), after the sweep began to run at every open | "repaired waits for a sweep a timed pass asked for, though its repair has not begun" |
