@@ -92,21 +92,43 @@ class DyingMetadataStore implements JournaledMetadataStore {
     Stream<DataEntry> dataListing, {
     Duration pause = Duration.zero,
     int pageSize = IdbFileMetadataStore.repairPageSize,
-    bool takeOver = false,
+    bool Function()? stop,
+    void Function(RepairState state)? onProgress,
+  }) => repairFrom(
+    partition,
+    (_) => dataListing,
+    pause: pause,
+    pageSize: pageSize,
+    stop: stop,
+    onProgress: onProgress,
+  );
+
+  @override
+  Future<RepairReport> repairFrom(
+    String partition,
+    Stream<DataEntry> Function(String? after) listing, {
+    Duration pause = Duration.zero,
+    int pageSize = IdbFileMetadataStore.repairPageSize,
     bool Function()? stop,
     void Function(RepairState state)? onProgress,
   }) => _alive(
-    () => inner.repair(
+    () => inner.repairFrom(
       partition,
-      dataListing,
+      listing,
       pause: pause,
       pageSize: pageSize,
-      takeOver: takeOver,
       // A kill stops the walk at its next page, as it stops everything else.
       stop: () => dead || (stop?.call() ?? false),
       onProgress: onProgress,
     ),
   );
+
+  @override
+  Future<bool> startSweep(String partition) =>
+      _alive(() => inner.startSweep(partition));
+
+  @override
+  String get databaseName => inner.databaseName;
 
   @override
   Future<int> commitStaged(
@@ -186,10 +208,6 @@ class DyingMetadataStore implements JournaledMetadataStore {
 
   @override
   Future<int> count(String partition) => _alive(() => inner.count(partition));
-
-  @override
-  Future<List<ObjectInfo>> nextToCheck(String partition, int limit) =>
-      _alive(() => inner.nextToCheck(partition, limit));
 
   @override
   Future<bool> adopt(String partition, DataEntry file) =>

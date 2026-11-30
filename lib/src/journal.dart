@@ -144,25 +144,38 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
 
   /// Brings the records of [partition] in sync with its files, [dataListing], which
   /// must be **in the order of the keys** and **taken after the repair became
-  /// pending** (the database is new, or [markRepairNeeded] was called). It changes only
-  /// what differs, and leaves alone every key the cache changed while the repair was
-  /// pending and every key with a file operation owed: the journal keeps those in sync,
-  /// and the listing may be older than they are. In pages that write at most [pageSize]
-  /// records, each its own transaction, with [pause] between them; how far it got is
-  /// written down with each page, so a repair that is cut short takes up where it
-  /// stopped the next time. [stop], asked between pages, ends this run early. A
-  /// partition that is in sync is left as it is. One runner at a time, across every
-  /// connection to the database; with [takeOver], a lease another runner left is taken
-  /// all the same, for a caller that knows no other runner is alive (one process owns
-  /// the database, and the last one was killed). The report is of the whole repair,
-  /// every run of it.
+  /// pending** (the database is new, or [markRepairNeeded] was called). See
+  /// [repairFrom], which asks for the listing itself, at the right moment and from
+  /// where an earlier run stopped; this is that with a listing of every file.
   @override
   Future<RepairReport> repair(
     String partition,
     Stream<DataEntry> dataListing, {
     Duration pause,
     int pageSize,
-    bool takeOver,
+    bool Function()? stop,
+    void Function(RepairState state)? onProgress,
+  });
+
+  /// Brings the records of [partition] in sync with its files. [listing] is asked once,
+  /// after this run has read where the repair stands, for the files whose keys come
+  /// after the given key (null: every file), **in the order of the keys**
+  /// (`DataStore.listInOrder` is one). It changes only what differs, and leaves alone
+  /// every key the cache changed while the repair was pending and every key with a file
+  /// operation owed: the journal keeps those in sync, and the listing may be older than
+  /// they are. In pages that write at most [pageSize] records, each its own transaction,
+  /// with [pause] between them; how far it got is written down with each page, so a
+  /// repair that is cut short takes up where it stopped the next time, and lists only
+  /// what is left. [stop], asked between pages, ends this run early. A partition that
+  /// is in sync is left as it is. Each page checks that the repair is still this run's
+  /// (not marked again, not finished by another), so the result is right however many
+  /// run at once; the caller's lock is what keeps it to one. The report is of the whole
+  /// repair, every run of it.
+  Future<RepairReport> repairFrom(
+    String partition,
+    Stream<DataEntry> Function(String? after) listing, {
+    Duration pause,
+    int pageSize,
     bool Function()? stop,
     void Function(RepairState state)? onProgress,
   });
@@ -178,15 +191,17 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// it before the listing for the repair is taken.
   Future<void> markRepairNeeded(String partition);
 
-  /// The next [limit] records of [partition] after where the last call stopped, in the
-  /// order of the keys, going round to the first after the last; and moves that place
-  /// on, in the same transaction. For a look at every record's file in turn, however
-  /// many there are and however short the sessions. None while the partition's repair
-  /// is pending (the repair looks at every one).
-  Future<List<ObjectInfo>> nextToCheck(String partition, int limit);
+  /// Begins a routine sweep of [partition], when it is in sync: the same walk as a
+  /// repair (from the beginning, every change noted until it is done), marked as a
+  /// sweep, which a backend runs a few pages at a time. Nothing when a repair or a
+  /// sweep is pending. Returns whether one was begun.
+  Future<bool> startSweep(String partition);
 
   /// The number of records in [partition], from its totals row (one read).
   Future<int> count(String partition);
+
+  /// The database's name: what a lock on a partition's repair is named after.
+  String get databaseName;
 
   /// Makes a record for the file [file] of [partition], if it has none, its repair is
   /// pending, and the cache has not changed the key since (nor owes it a file
@@ -197,18 +212,14 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   Future<bool> adopt(String partition, DataEntry file);
 }
 
-/// How long a repair's runner holds the partition after its last page: another
-/// connection to the database (a tab, a process) takes the repair over only once this
-/// has passed with no page written, which is what a runner that was killed leaves.
-const Duration repairLease = Duration(seconds: 30);
-
 /// Where a partition's repair stands.
 class RepairState {
   /// A state.
   const RepairState({
     required this.done,
     this.cursor,
-    this.heldElsewhere = false,
+    this.sweep = false,
+    this.doneAt,
     required this.soFar,
   });
 
@@ -220,9 +231,13 @@ class RepairState {
   /// keys, or null when it has not begun. The next run takes up after it.
   final String? cursor;
 
-  /// Whether another connection to the database (another tab, another process) is
-  /// running the repair: it wrote a page less than a lease ago.
-  final bool heldElsewhere;
+  /// Whether it is a routine sweep (begun by [JournaledMetadataStore.startSweep]),
+  /// not a repair after a loss: the records are all there, and a lookup need not look
+  /// for a file.
+  final bool sweep;
+
+  /// When the last repair or sweep finished, if it has.
+  final DateTime? doneAt;
 
   /// What the repair has done so far, over every run of it.
   final RepairReport soFar;
@@ -230,5 +245,5 @@ class RepairState {
   @override
   String toString() =>
       'RepairState(done: $done, cursor: $cursor, '
-      '${heldElsewhere ? 'held elsewhere, ' : ''}$soFar)';
+      '${sweep ? 'a sweep, ' : ''}$soFar)';
 }

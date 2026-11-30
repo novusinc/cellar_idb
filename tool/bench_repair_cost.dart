@@ -174,22 +174,6 @@ Future<void> main(List<String> args) async {
       await store.repair('files', Stream.fromIterable(listing));
     }
 
-    // The look in turn of a timed pass (and of an open): the next 256 records, and a
-    // look at each one's file.
-    final looks = <int>[];
-    for (var pass = 0; pass < 20; pass++) {
-      final watch = Stopwatch()..start();
-      for (final info in await store.nextToCheck('files', 256)) {
-        await files.exists(info.key);
-      }
-      looks.add(watch.elapsedMicroseconds);
-    }
-    looks.sort();
-    stdout.writeln(
-      'a look in turn at 256 records and their files: '
-      'p50 ${(looks[10] / 1000).toStringAsFixed(1)} ms, '
-      'max ${(looks.last / 1000).toStringAsFixed(1)} ms',
-    );
     await store.close();
 
     // ── Calls to SQLite ────────────────────────────────────────────────────────

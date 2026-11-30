@@ -1,6 +1,7 @@
+import 'dart:async';
 // Run by kill_test.dart as a separate process that the test kills.
 //
-//   dart run test/support/kill_child.dart <directory> commit|repair|mid-transaction
+//   dart run test/support/kill_child.dart <directory> commit|repair|mid-transaction|hold-lock
 import 'dart:io';
 
 import 'package:cellar/cellar_lowlevel.dart';
@@ -18,6 +19,18 @@ Future<void> main(List<String> args) async {
   );
   final store = opened.store;
   final written = DateTime.utc(2020);
+  if (args[1] == 'hold-lock') {
+    // Holds a repair's lock, and is killed while it holds it.
+    await FileRepairLock(args[0]).run(
+      'partition',
+      until: Completer<void>().future,
+      () async {
+        stdout.writeln('held');
+        await Future<void>.delayed(const Duration(hours: 1));
+        return true;
+      },
+    );
+  }
   if (args[1] == 'mid-transaction') {
     // Records committed, then a transaction left in the middle with its changes
     // already written to the file (a cache of one page makes SQLite spill them), so
@@ -53,8 +66,7 @@ Future<void> main(List<String> args) async {
     }
   } else {
     stdout.writeln('ready');
-    // A database that was lost: every file needs its record back. One process owns the
-    // database, so a lease left by the one that was killed is taken.
+    // A database that was lost: every file needs its record back.
     await store.repair(
       'files',
       Stream.fromIterable([
@@ -65,7 +77,6 @@ Future<void> main(List<String> args) async {
             modified: written,
           ),
       ]),
-      takeOver: true,
       onProgress: (state) => stdout.writeln('page ${state.soFar.added}'),
     );
     stdout.writeln('repaired');

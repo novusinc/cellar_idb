@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:cellar/cellar.dart' show EvictionOrder, validateKey;
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/src/journal.dart';
+import 'package:cellar_idb/src/repair_lock.dart';
 
 /// The cellar keys that carry the use of an object in its metadata: they are the
 /// store's fields, and a copy of an object does not carry them.
@@ -61,6 +62,9 @@ class ComposedBackend
     required this.keyPrefix,
     required this._staleAfter,
     required this._repairPause,
+    required this._repairLock,
+    required this._sweepEvery,
+    required this._sweepPagesPerStep,
     required this._now,
     this._onError,
     this._onLost,
@@ -79,9 +83,13 @@ class ComposedBackend
   /// [staleAfter] is how old a note or a staged object must be before this backend
   /// takes it for one that nobody is working on. Zero, the default, is right when one
   /// process owns the stores (a phone, a desktop): at open, everything left over is
-  /// dead, a repair's lease included. Where another tab may be in the middle of a
-  /// write, give it a minute; a repair another tab holds is then left to it until its
-  /// lease runs out.
+  /// dead. Where another tab may be in the middle of a write, give it a minute.
+  ///
+  /// [repairLock] keeps the partition's repair to one runner across whatever shares the
+  /// database ([defaultRepairLock]: Web Locks in a browser, the process elsewhere; a
+  /// `FileRepairLock` for a desktop application that may run twice). See [RepairLock]
+  /// for what depends on it (the work is not done twice) and what does not (any record
+  /// or file).
   ///
   /// **A repair, when the database is new.** If the partition's records were never
   /// checked against its files in this database (it was lost and made again), a
@@ -90,15 +98,17 @@ class ComposedBackend
   /// finds its file and makes the record there and then. The repair works in short
   /// pages (a lookup made meanwhile waits about a hundredth of a second), with
   /// [repairPause] between them if the application wants it slower still, remembers
-  /// how far it got, and takes up from there the next time the application runs. [repaired] completes when it is done, and
-  /// [onRepaired] is told.
+  /// how far it got, and takes up from there the next time the application runs.
+  /// [repaired] completes when it is done, and [onRepaired] is told.
   ///
-  /// **A look for files removed from outside, when it is not.** With [checkOnOpen], the
-  /// default, `open` makes the same checks as each timed pass ([reconcile]): the
-  /// [reconcileSample] oldest records, before it returns, and the next [rollingSample]
-  /// in turn, in the background ([checked]). The OS clears cache folders while the
-  /// application is closed, and the lifecycle's first timed pass comes only after its
-  /// interval, which a short session never reaches.
+  /// **A sweep, a little at a time, when it is not.** Files removed or added from
+  /// outside are found by a sweep: the same walk as a repair, begun at most every
+  /// [sweepEvery] and run [sweepPagesPerStep] pages at a time, at each open and each
+  /// timed pass ([reconcile]), so a phone, which runs it only while the application is
+  /// used, gets through any partition over a few sessions, with one folder's names in
+  /// memory. With [checkOnOpen], the default, `open` also looks at the
+  /// [reconcileSample] oldest records before it returns, which a purge of a cache folder
+  /// takes first, and a step of the sweep runs in the background ([checked]).
   ///
   /// [onError] is told of what failed without failing a caller. [onLost] is told of a
   /// record that was dropped because its file was gone.
@@ -109,6 +119,9 @@ class ComposedBackend
     String keyPrefix = '',
     Duration staleAfter = Duration.zero,
     Duration repairPause = Duration.zero,
+    RepairLock? repairLock,
+    Duration sweepEvery = const Duration(days: 1),
+    int sweepPagesPerStep = 5,
     bool checkOnOpen = true,
     DateTime Function()? now,
     void Function(Object error, StackTrace stackTrace)? onError,
@@ -122,17 +135,23 @@ class ComposedBackend
       keyPrefix: keyPrefix,
       staleAfter: staleAfter,
       repairPause: repairPause,
+      repairLock: repairLock ?? defaultRepairLock(),
+      sweepEvery: sweepEvery,
+      sweepPagesPerStep: sweepPagesPerStep,
       now: now ?? DateTime.now,
       onError: onError,
       onLost: onLost,
       onRepaired: onRepaired,
     );
     await backend.recover(olderThan: staleAfter);
-    if (!(await metadata.repairState(partition)).done) {
+    final state = await metadata.repairState(partition);
+    if (!state.done && !state.sweep) {
+      // A repair after a loss: at once, and all of it.
+      backend._recoveryPending = true;
       backend._startRepair();
     } else if (checkOnOpen) {
       await backend._checkOldest();
-      backend._checking = backend._checkInTurn();
+      backend._checking = backend._sweepStep();
     }
     return backend;
   }
@@ -147,6 +166,9 @@ class ComposedBackend
   final JournaledMetadataStore _metadata;
   final Duration _staleAfter;
   final Duration _repairPause;
+  final RepairLock _repairLock;
+  final Duration _sweepEvery;
+  final int _sweepPagesPerStep;
   final DateTime Function() _now;
   final void Function(Object error, StackTrace stackTrace)? _onError;
   final void Function(String key)? _onLost;
@@ -154,67 +176,67 @@ class ComposedBackend
 
   // ── A repair in the background ────────────────────────────────────────────
 
-  /// Whether the partition's records are still being brought back: a lookup that
-  /// finds none looks for the file.
-  bool _repairPending = false;
+  /// Whether the partition's records are still being brought back after a loss (a
+  /// repair, not a routine sweep): a lookup that finds none looks for the file.
+  bool _recoveryPending = false;
   Future<RepairReport?>? _repairing;
 
-  /// When another connection holds the repair: the time to look again.
-  Timer? _repairRetry;
-
-  /// Completes when the repair that is running here has finished, with what the whole
-  /// repair did; at once, with null, when none is running here. A repair that fails,
-  /// is stopped by [dispose], or is run by another connection, completes with null,
-  /// and is taken up again later.
+  /// Completes when the repair, or the step of a sweep, that is running here has
+  /// finished, with what the whole repair did when it is done; at once, with null,
+  /// when none is running here. One that fails, is stopped by [dispose], ends its
+  /// step, or is run by another tab or process, completes with null, and is taken up
+  /// again at the next open or timed pass.
   Future<RepairReport?> get repaired => _repairing ?? Future.value();
 
   /// How many times one start of the repair begins again after being marked needed
   /// while it ran, before it leaves the rest to the next pass.
   static const int _repairRestarts = 3;
 
-  /// Starts the partition's repair, or does nothing when it is running here.
+  /// Completes when this backend is disposed: a wait for the lock ends then.
+  final Completer<void> _gone = Completer<void>();
+
+  /// The name of the partition's lock: its database and itself.
+  String get _lockName => 'cellar_idb:${_metadata.databaseName}:$partition';
+
+  /// Starts the partition's repair in the background (all of it, after a loss; a step,
+  /// for a sweep), or does nothing when one runs here.
   void _startRepair() {
     if (_repairing != null || isDisposed) return;
-    _repairRetry?.cancel();
-    _repairRetry = null;
-    _repairPending = true;
     _repairing = () async {
       try {
         for (var run = 0; run <= _repairRestarts && !isDisposed; run++) {
-          // Pending now, so the listing is taken after it became so: whatever the
-          // cache changes from here on is noted, and left alone by the repair.
-          // With no grace, one process owns the stores (see open): a lease left
-          // from before is a dead process's, and is taken.
-          //
-          // Edge case E16 (docs/DESIGN.md, section 12): without this, a relaunch after
-          // a crash in the middle of a repair waited for the dead process's lease to
-          // run out (30 s) before it went on. Found by the kill test; guarded by "an
-          // open where one process owns the stores takes up a repair whose runner was
-          // killed, without waiting for its lease".
-          final takeOver = _staleAfter == Duration.zero;
           var state = await _metadata.repairState(partition);
-          if (!state.done && (takeOver || !state.heldElsewhere)) {
-            await _metadata.repair(
-              partition,
-              _listing(),
-              pause: _repairPause,
-              takeOver: takeOver,
-              stop: () => isDisposed,
-            );
-            state = await _metadata.repairState(partition);
-          }
-          if (state.done) {
-            _repairPending = false;
-            _onRepaired?.call(state.soFar);
-            return state.soFar;
-          }
+          _recoveryPending = !state.done && !state.sweep;
+          if (state.done) return _finished(state);
+          final sweep = state.sweep;
+          var pages = 0;
+          // One runner across tabs and processes (RepairLock: the work is not done
+          // twice; no record depends on it).
+          final ran = await _repairLock.run(
+            _lockName,
+            until: _gone.future,
+            () async {
+              await _metadata.repairFrom(
+                partition,
+                // Listed when the store asks, from where the repair stopped: after the
+                // repair it is for was marked (edge case E14), and only what is left.
+                (after) => _data.listInOrder(after: after),
+                pause: _repairPause,
+                stop: () =>
+                    isDisposed || (sweep && pages >= _sweepPagesPerStep),
+                onProgress: (_) => pages++,
+              );
+              return true;
+            },
+          );
+          // Disposed while it waited for another tab or process to let go.
+          if (ran == null) return null;
+          state = await _metadata.repairState(partition);
+          _recoveryPending = !state.done && !state.sweep;
+          if (state.done) return _finished(state);
           if (isDisposed) return null;
-          if (state.heldElsewhere) {
-            // Another tab or process runs it (edge case E15). Look again once its lease
-            // could have run out: it may have finished, or died.
-            _repairRetry = Timer(repairLease, _startRepair);
-            return null;
-          }
+          // A sweep's step is over; the next open or timed pass takes the next one.
+          if (sweep && state.sweep && pages >= _sweepPagesPerStep) return null;
           // Marked needed again while it ran (edge case E14): again, with a new
           // listing, since the old one may be from before the mark.
         }
@@ -229,20 +251,28 @@ class ComposedBackend
     }();
   }
 
-  /// The files of the partition, in the order of the keys (the order the records are
-  /// read in), **listed when the stream is listened to**: the store listens once it has
-  /// taken the repair, so the listing is from after the repair it is for was marked,
-  /// and a mark that comes later is seen at the next page.
-  ///
-  /// Edge case E14 (docs/DESIGN.md, section 12): listed before the repair was taken, a
-  /// mark landing in between let the run take the new generation with a listing from
-  /// before it, and a file deleted in that moment came back as a record with no file.
-  /// Found by a test; guarded by "a listing is taken after the repair it is for is
-  /// taken, so a mark that comes between is never missed".
-  Stream<DataEntry> _listing() async* {
-    final files = await _data.list('')
-      ..sort((a, b) => a.key.compareTo(b.key));
-    yield* Stream.fromIterable(files);
+  RepairReport _finished(RepairState state) {
+    _recoveryPending = false;
+    _onRepaired?.call(state.soFar);
+    return state.soFar;
+  }
+
+  /// Runs a step of the routine sweep, beginning one when the last finished more than
+  /// [_sweepEvery] ago (the time decides only when to look again, never what is
+  /// found). Edge case E31 (docs/DESIGN.md, section 12). Never throws.
+  Future<void> _sweepStep() async {
+    try {
+      final state = await _metadata.repairState(partition);
+      if (state.done) {
+        final last = state.doneAt;
+        if (last != null && _now().difference(last) < _sweepEvery) return;
+        await _metadata.startSweep(partition);
+      }
+      _startRepair();
+      await _repairing;
+    } catch (error, stackTrace) {
+      _onError?.call(error, stackTrace);
+    }
   }
 
   @override
@@ -270,6 +300,17 @@ class ComposedBackend
   /// that are staged and waiting for their commit, however old".
   final Set<String> _committing = {};
 
+  /// How many of this backend's stagings are under way: their bytes are on the disk
+  /// before their id is known, so they are not in [_committing] yet. Edge case E33
+  /// (docs/DESIGN.md, section 12): a staged object is made, and written, before
+  /// `stage` returns its id, and `recover` took one that looked old (a stream that
+  /// stalled for longer than the grace, or a clock ahead of the disk's) for a leftover
+  /// and discarded it; the commit then named bytes that were gone, and the write was
+  /// acknowledged with the previous bytes, or none, at the key. Found by a scenario
+  /// seed; guarded by "a staging under way is not taken for a leftover, however old it
+  /// looks".
+  int _staging = 0;
+
   /// Notes whose files are in sync, to be cleared together.
   final List<int> _settled = [];
   Timer? _clearTimer;
@@ -283,23 +324,27 @@ class ComposedBackend
 
   /// Makes the file at [key] what its record says, as the record is now: the staged
   /// bytes it names are renamed over the key, or, with no record, the file is deleted.
-  /// Returns the staged object the record names, if any.
+  /// Returns the staged object the record names, if any, and whether this call put it
+  /// at the key.
   ///
   /// Edge case E9 (docs/DESIGN.md, section 12): a note names a place, not an action.
   /// Replayed as actions ("put these bytes", "delete that file") in order, the notes of
   /// a key written, deleted and written again undid the last write. Found while
   /// designing the journal; guarded by "notes left for a key that was deleted and
   /// written again do not undo the last write".
-  Future<String?> _settle(String key) async {
+  Future<_Settled> _settle(String key) async {
     final entry = await _metadata.entry(partition, key);
     if (entry == null) {
       await _data.delete(key);
-      return null;
+      return const _Settled(null, moved: false);
     }
     final staged = entry.staged;
-    // False when it was promoted already: the key holds it.
-    if (staged != null) await _data.promote(staged, key);
-    return staged;
+    if (staged == null) return const _Settled(null, moved: false);
+    // False when it is not staged: promoted already (the key holds it), or gone. (A
+    // statement of its own, not `staged != null && await …`: edge case E10, see
+    // `adopt`.)
+    final moved = await _data.promote(staged, key);
+    return _Settled(staged, moved: moved);
   }
 
   /// Makes the files under [prefix] what the records say: files with no record are
@@ -331,25 +376,30 @@ class ComposedBackend
 
   /// Does the file operation the note [note] is for, in its turn, and marks the note
   /// to be cleared. While it waits or runs, a read of the key waits for it. Returns the
-  /// staged object the key's record names afterwards, if any.
-  Future<String?> _afterCommit({String? key, String? prefix, int? note}) async {
+  /// staged object the key's record names afterwards, if any, and whether this call
+  /// put it at the key.
+  Future<_Settled> _afterCommit({
+    String? key,
+    String? prefix,
+    int? note,
+  }) async {
     if (key != null) {
       _busyKeys[key] = (_busyKeys[key] ?? 0) + 1;
     } else {
       _busyPrefixes.add(prefix!);
     }
     try {
-      final String? staged;
+      final _Settled settled;
       if (key != null) {
-        staged = await _inOrder(() => _settle(key));
+        settled = await _inOrder(() => _settle(key));
         // Whatever failed for this key before is done now too.
         _unsettled.remove(key)?.forEach(_clearLater);
       } else {
-        staged = null;
+        settled = const _Settled(null, moved: false);
         await _inOrder(() => _settlePrefix(prefix!));
       }
       if (note != null) _clearLater(note);
-      return staged;
+      return settled;
     } catch (_) {
       // The note stays owed. A read of the key tries again, and so does the next open.
       if (key != null && note != null) {
@@ -434,8 +484,13 @@ class ComposedBackend
     // Edge case E1 (docs/DESIGN.md, section 12). Found while writing the design down;
     // guarded by "a power cut that undid a rename after its note was cleared: the
     // staged bytes are put in place, not thrown away".
+    final listed = await _data.listStaged();
+    // Read with the listing, before anything else can run: a staging under way now may
+    // be in the listing under an id this backend does not know yet (edge case E33, at
+    // [_staging]). While one is, nothing unnamed is thrown away; the next look does it.
+    final staging = _staging > 0;
     final left = [
-      for (final staged in await _data.listStaged())
+      for (final staged in listed)
         if (!_committing.contains(staged.id) &&
             (olderThan == Duration.zero || !staged.modified.isAfter(before)))
           staged.id,
@@ -446,8 +501,10 @@ class ComposedBackend
       try {
         final key = named[id];
         if (key != null) {
+          // Named by a record, so committed: putting it in place is right whoever
+          // staged it.
           await _afterCommit(key: key);
-        } else {
+        } else if (!staging) {
           await _data.discardStaged(id);
         }
       } catch (error, stackTrace) {
@@ -514,11 +571,17 @@ class ComposedBackend
     );
   }
 
-  /// Stages bytes, and marks them as this backend's own until they are committed.
+  /// Stages bytes, and marks them as this backend's own until they are committed: from
+  /// before they are on the disk ([_staging]), and by their id once it is known.
   Future<StagedObject> _stage(Future<StagedObject> Function() stage) async {
-    final staged = await stage();
-    _committing.add(staged.id);
-    return staged;
+    _staging++;
+    try {
+      final staged = await stage();
+      _committing.add(staged.id);
+      return staged;
+    } finally {
+      _staging--;
+    }
   }
 
   /// Commits the record of [staged] as the object at [key], then puts the bytes there.
@@ -553,15 +616,54 @@ class ComposedBackend
         }
         rethrow;
       }
-      final current = await _afterCommit(key: key, note: note);
-      // Another write, or a delete, of the key was committed before these bytes
-      // were put there: the record names other bytes, and these are nobody's.
-      // Edge case E2 (docs/DESIGN.md, section 12); guarded by "writes, overwrites,
-      // deletes and copies of a few keys, all at once".
-      if (current != staged.id) await _data.discardStaged(staged.id);
+      final settled = await _afterCommit(key: key, note: note);
+      if (settled.staged != staged.id) {
+        // Another write, or a delete, of the key was committed before these bytes
+        // were put there: the record names other bytes, and these are nobody's.
+        // Edge case E2 (docs/DESIGN.md, section 12); guarded by "writes, overwrites,
+        // deletes and copies of a few keys, all at once".
+        await _data.discardStaged(staged.id);
+      } else if (!settled.moved) {
+        await _failIfLost(key, staged);
+      }
       if (_listeners.isNotEmpty) await _tellGrowth(before);
     } finally {
       _committing.remove(staged.id);
+    }
+  }
+
+  /// The record of [key] names [staged], and this write's promotion found it no longer
+  /// staged. Nearly always another promotion put it there first (a read, or another
+  /// tab, settling the key). If the key does not hold it, its bytes were removed before
+  /// they were put in place: the record says what is not there, so it goes, with the
+  /// file at the key, and the write fails instead of being acknowledged.
+  ///
+  /// Edge case E35 (docs/DESIGN.md, section 12). Only another process can remove them:
+  /// this backend never takes its own staging for a leftover (E33), but another tab,
+  /// or a second instance of a desktop application, knows a staging under way only by
+  /// its age, and takes one older than its grace for a leftover. Before this check the
+  /// write was acknowledged with the previous bytes, or none, at the key. The key is
+  /// compared by size, the one thing a rename cannot change: bytes of the same size at
+  /// the key are taken for these, so a loss is missed when the previous object had the
+  /// same size. Found by a scenario seed; guarded by "a write whose staged bytes another
+  /// process removed fails, and leaves nothing at the key".
+  Future<void> _failIfLost(String key, StagedObject staged) async {
+    final landed = await _data.stat(key);
+    if (landed != null && landed.size == staged.size) return;
+    final lost = await _inOrder(() async {
+      final entry = await _metadata.entry(partition, key);
+      // Another write, or a delete, of the key since: the key is that one's now.
+      if (entry == null || entry.staged != staged.id) return false;
+      final removed = await _metadata.removeIfUnchanged(partition, key, entry);
+      if (!removed) return false;
+      // In the same turn, so no settle of the key comes between. A crash before the
+      // delete leaves the previous bytes at the key with no record, which a repair
+      // adopts: under a content key, the same bytes.
+      await _data.delete(key);
+      return true;
+    });
+    if (lost) {
+      throw WriteError(key, cause: StagedBytesLost(staged.id));
     }
   }
 
@@ -627,18 +729,25 @@ class ComposedBackend
       final lost = await _inOrder(() async {
         final entry = await _metadata.entry(partition, key);
         if (entry == null) return false;
-        if (await _data.exists(key)) return false;
         final staged = entry.staged;
         if (staged != null) {
-          // Its bytes may still be staged (a rename a power cut undid, edge case E1):
-          // put them where they belong instead of dropping the record. (A statement of
-          // its own, not `staged != null && await …`: edge case E10, see `adopt`.)
+          // Its bytes may still be staged (a rename a power cut undid, edge case E1,
+          // or one another tab has not done yet): put them where they belong instead
+          // of dropping the record. (A statement of its own, not
+          // `staged != null && await …`: edge case E10, see `adopt`.)
           final waiting = await _data.isStaged(staged);
           if (waiting) {
             await _data.promote(staged, key);
             return false;
           }
         }
+        // Looked at after the staged bytes, in the order a rename moves them. Edge case
+        // E34 (docs/DESIGN.md, section 12): looked at first, the key was empty, another
+        // tab's rename then moved the bytes, the staged place was empty too, and the
+        // record of a write that had landed was dropped. Found by a scenario seed with
+        // two tabs; guarded by "a look for a lost file that races another tab's rename
+        // keeps the record".
+        if (await _data.exists(key)) return false;
         // Removed only if it is still the record judged lost. Edge case E32
         // (docs/DESIGN.md, section 12): the look for lost files runs beside the
         // callers, and a write of the key commits its record outside this queue (only
@@ -666,7 +775,7 @@ class ComposedBackend
   Future<ObjectInfo?> head(String key) async {
     checkNotDisposed();
     final info = await _metadata.get(partition, key);
-    if (info != null || !_repairPending) return info;
+    if (info != null || !_recoveryPending) return info;
     // No record, and the repair has not finished: the record may be one that was
     // lost with the database. If the file is there, its record is made now, and the
     // caller is not told that an object it has is missing. Edge case E18 (docs/DESIGN.md,
@@ -718,7 +827,7 @@ class ComposedBackend
   /// tests' model; guarded by "while a lost database is repaired, a delete of an object
   /// whose record is not back yet stays deleted".
   Future<void> _bringBack(String key) async {
-    if (_repairPending) await head(key);
+    if (_recoveryPending) await head(key);
   }
 
   // ── Delete and copy ────────────────────────────────────────────────────────
@@ -773,11 +882,10 @@ class ComposedBackend
   Future<void> dispose() async {
     if (isDisposed) return;
     markDisposed();
+    _gone.complete();
     _listeners.clear();
     _clearTimer?.cancel();
     _clearTimer = null;
-    _repairRetry?.cancel();
-    _repairRetry = null;
     await _checking;
     // A repair stops at its next page, and has written down where.
     await _repairing;
@@ -854,22 +962,21 @@ class ComposedBackend
     }
   }
 
-  // ── Files removed from outside ─────────────────────────────────────────────
+  // ── Files removed or added from outside ────────────────────────────────────
   //
   // The journal keeps every change the cache makes in sync; nothing it does can leave a
-  // record without its file. What it cannot see is a file removed from outside: the OS
-  // clearing a cache folder, a cleaner, a user. Three things look for those, each cheap:
+  // record without its file. What it cannot see is a file removed or added from
+  // outside: the OS clearing a cache folder, a cleaner, a user. Three things look:
   //
   // - every read: one that finds no file drops the record (`_dropIfLost`);
   // - the oldest records, at every open and every timed pass ([_checkOldest]): a purge
-  //   of a cache folder takes everything, or the oldest first, so a handful tells;
-  // - the next records in turn, at every open and every timed pass ([_checkInTurn]):
-  //   files removed here and there, which no sample of the oldest would see. Where it
-  //   stopped is kept in the database, so every record's file is looked at in turn,
-  //   however many there are and however short the sessions.
-  //
-  // A few files gone are dropped one by one. Many gone means a purge, and the partition
-  // is repaired (a walk of every file and record, which is what finds the rest).
+  //   of a cache folder takes everything, or the oldest first, so a handful tells at
+  //   once, and the partition is repaired (all of it, in the background);
+  // - the sweep ([_sweepStep]): the repair's own walk of every file and record, begun at
+  //   most every `sweepEvery` and run a few pages at every open and every timed pass,
+  //   from where it stopped (kept in the database), so every file and record is compared
+  //   (files added from outside included) however many there are and however short the
+  //   sessions, with one folder's names in memory.
 
   /// How many of the oldest records [open] and [reconcile] look at for a purge. At the
   /// open as well as on a timer: edge case E30 (docs/DESIGN.md, section 12), the OS
@@ -878,31 +985,18 @@ class ComposedBackend
   /// closed are noticed at the next open".
   static const int reconcileSample = 16;
 
-  /// The fewest records [open] and [reconcile] look at in turn, after where the last
-  /// look stopped. A look takes a fiftieth of the partition, between this and
-  /// [rollingSampleMost], so that a partition of up to 204,800 records is gone round in
-  /// at most 50 looks. Measured here: 256 records and their files in about 5 ms.
-  ///
-  /// Edge case E31 (docs/DESIGN.md, section 12): a sample of the oldest alone almost
-  /// never sees files removed here and there in a large partition. Raised by the owner;
-  /// guarded by "files removed from outside here and there are found in turn, and
-  /// dropped without a repair".
-  static const int rollingSample = 256;
-
-  /// The most records a look in turn takes (about 80 ms here).
-  static const int rollingSampleMost = 4096;
-
-  /// The look in turn that [open] started in the background, if it is still going.
+  /// The step of the sweep that [open] started in the background, if it is going.
   Future<void>? _checking;
 
-  /// Completes when the look in turn that [open] started is done.
+  /// Completes when the step of the sweep that [open] started is done.
   Future<void> get checked => _checking ?? Future.value();
 
   /// Called by the lifecycle before each timed pass. The journal keeps the files and
   /// the records in sync, so there is nothing to compare; this does what only time
   /// reveals. It finishes what a process that died (another tab) left owed for more
-  /// than a minute, looks for files removed from outside ([_checkOldest],
-  /// [_checkInTurn]), and takes up a repair that was cut short or failed.
+  /// than a minute, looks at the oldest records for a purge ([_checkOldest]), takes up
+  /// a repair that was cut short or failed, and runs a step of the sweep
+  /// ([_sweepStep]).
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
@@ -911,10 +1005,14 @@ class ComposedBackend
         : const Duration(minutes: 1);
     await recover(olderThan: grace);
     await _checkOldest();
-    await _checkInTurn();
-    // Taken up here too when an earlier run was cut short or failed.
     final state = await _metadata.repairState(partition);
-    if (!state.done) _startRepair();
+    if (!state.done && !state.sweep) {
+      // A repair after a loss, cut short or failed: in the background, all of it.
+      _recoveryPending = true;
+      _startRepair();
+    } else {
+      await _sweepStep();
+    }
   }
 
   /// Looks at the [reconcileSample] oldest records for a file that is gone. If one is,
@@ -929,22 +1027,6 @@ class ComposedBackend
         limit: reconcileSample,
       );
       if (await _dropLost(oldest) > 0) await _repairAfterLoss();
-    } catch (error, stackTrace) {
-      _onError?.call(error, stackTrace);
-    }
-  }
-
-  /// Looks at the next records in turn (a fiftieth of the partition, between
-  /// [rollingSample] and [rollingSampleMost]) for a file that is gone, and drops the
-  /// record of each. When more than one in sixteen is gone, files went in bulk, and the
-  /// partition is repaired. Never throws.
-  Future<void> _checkInTurn() async {
-    try {
-      final records = await _metadata.count(partition);
-      final take = (records ~/ 50).clamp(rollingSample, rollingSampleMost);
-      final next = await _metadata.nextToCheck(partition, take);
-      final lost = await _dropLost(next);
-      if (lost > 0 && lost * 16 > next.length) await _repairAfterLoss();
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
     }
@@ -968,6 +1050,7 @@ class ComposedBackend
   Future<void> _repairAfterLoss() async {
     if (isDisposed) return;
     await _metadata.markRepairNeeded(partition);
+    _recoveryPending = true;
     _startRepair();
   }
 
@@ -976,4 +1059,30 @@ class ComposedBackend
     checkNotDisposed();
     await _metadata.remove(partition, key);
   }
+}
+
+/// What settling a key found: the staged object its record names, if any, and whether
+/// that settle put it at the key (false when it was not staged any more).
+class _Settled {
+  const _Settled(this.staged, {required this.moved});
+
+  final String? staged;
+  final bool moved;
+}
+
+/// The cause of the [WriteError] of a write whose staged bytes were removed before they
+/// were put at the key (edge case E35, `docs/DESIGN.md` section 12): by another process
+/// that took them for a leftover, its grace being shorter than the write took. Nothing
+/// is at the key afterwards; the write can be tried again.
+class StagedBytesLost implements Exception {
+  /// The bytes staged as [staged] were gone at their promotion.
+  const StagedBytesLost(this.staged);
+
+  /// The id of the staged object that was gone.
+  final String staged;
+
+  @override
+  String toString() =>
+      'StagedBytesLost: the staged bytes $staged were removed before they were '
+      'put at the key';
 }

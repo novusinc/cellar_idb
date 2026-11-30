@@ -1184,143 +1184,185 @@ void runStoreBattery(Engine engine) {
         expect(await store.count('files'), 3, reason: 'nothing dropped');
       });
 
-      group('one runner at a time, across connections', () {
+      group('two runners at once', () {
         late IdbFileMetadataStore other;
-        var otherNow = t0;
 
         setUp(() async {
-          otherNow = t0;
-          // A second connection to the same database: another tab, or process.
-          other = await IdbFileMetadataStore.open(
-            factory,
-            'meta.db',
-            now: () => otherNow,
-          );
+          // A second connection to the same database: another tab, or process,
+          // whose lock failed (the lock is what keeps it to one; nothing depends on it).
+          other = await IdbFileMetadataStore.open(factory, 'meta.db');
         });
 
         tearDown(() => other.close());
 
-        /// A listing that stops after its first file until [release] completes.
+        /// A listing that stops after its second file until [release] completes: the
+        /// walk has written its first page by then.
         Stream<DataEntry> held(Completer<void> release, int n) async* {
           for (var i = 0; i < n; i++) {
             yield DataEntry(key: key(i), size: 3, modified: at(0));
-            // After the second file: the walk has written its first page by then.
             if (i == 1) await release.future;
           }
         }
 
         test(
-          'a second connection does not run a repair that another holds, and is told so',
+          'leave the partition right, and the slower stops once the other is done',
           () async {
             final release = Completer<void>();
-            final first = store.repair(
-              'files',
-              held(release, 300),
-              pageSize: 1,
-            );
-            // Wait for the first page, which takes the lease.
+            final slow = store.repair('files', held(release, 300), pageSize: 1);
             while ((await other.repairState('files')).cursor == null) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
-            final second = await other.repair(
+            final fast = await other.repair(
               'files',
               Stream.fromIterable(files(300)),
             );
-            expect(second.added, lessThan(300), reason: 'it did not run');
-            expect((await other.repairState('files')).heldElsewhere, isTrue);
-            expect((await store.repairState('files')).heldElsewhere, isFalse);
+            expect(fast.added, greaterThan(0));
+            expect((await other.repairState('files')).done, isTrue);
+            // The slow one wakes, finds the repair finished, and writes nothing more.
             release.complete();
-            expect(await first, const RepairReport(added: 300));
-            final state = await other.repairState('files');
+            await slow;
+            final state = await store.repairState('files');
             expect(state.done, isTrue);
-            expect(state.heldElsewhere, isFalse);
+            expect(await store.count('files'), 300);
+            expect(await store.check(), isEmpty);
+          },
+        );
+      });
+
+      test(
+        'repairFrom asks for the listing once, from where the repair stopped',
+        () async {
+          await store.repair(
+            'files',
+            Stream.fromIterable(files(1200)),
+            pageSize: 100,
+            stop: () => true,
+          );
+          final stoppedAt = (await store.repairState('files')).cursor;
+          expect(stoppedAt, isNotNull);
+          final asked = <String?>[];
+          await store.repairFrom('files', (after) {
+            asked.add(after);
+            return Stream.fromIterable(
+              files(
+                1200,
+              ).where((f) => after == null || f.key.compareTo(after) > 0),
+            );
+          });
+          expect(asked, [stoppedAt]);
+          expect(await store.count('files'), 1200);
+          expect((await store.repairState('files')).done, isTrue);
+        },
+      );
+
+      test(
+        'repairFrom asks for no listing when the partition is in sync',
+        () async {
+          await store.repair('files', Stream.fromIterable(files(3)));
+          var asked = false;
+          await store.repairFrom('files', (_) {
+            asked = true;
+            return const Stream.empty();
+          });
+          expect(asked, isFalse);
+        },
+      );
+
+      group('a sweep', () {
+        test(
+          'is begun only on a partition in sync, and is marked a sweep',
+          () async {
+            expect(await store.startSweep('files'), isFalse, reason: 'new');
+            await store.repair('files', Stream.fromIterable(files(3)));
+            expect(await store.startSweep('files'), isTrue);
+            final state = await store.repairState('files');
+            expect(state.done, isFalse);
+            expect(state.sweep, isTrue);
+            expect(await store.startSweep('files'), isFalse, reason: 'pending');
           },
         );
 
         test(
-          'a runner that stops gives the lease up, and another takes it at once',
+          'finds what changed from outside, and says when it finished',
           () async {
+            await store.repair('files', Stream.fromIterable(files(5)));
+            await store.startSweep('files');
+            now = at(600);
+            // k00002 removed from outside, k00009 added.
+            final report = await store.repair(
+              'files',
+              Stream.fromIterable([
+                for (final f in files(5))
+                  if (f.key != key(2)) f,
+                DataEntry(key: key(9), size: 3, modified: at(0)),
+              ]),
+            );
+            expect(report.dropped, 1);
+            expect(report.added, 1);
+            final state = await store.repairState('files');
+            expect(state.done, isTrue);
+            expect(state.sweep, isTrue);
+            expect(state.doneAt, at(600));
+          },
+        );
+
+        test(
+          'is not a repair after a loss: anyRecoveryUnfinished counts only those',
+          () async {
+            expect(
+              await store.anyRecoveryUnfinished(),
+              isFalse,
+              reason: 'no row',
+            );
+            await store.markRepairNeeded('files');
+            expect(await store.anyRecoveryUnfinished(), isTrue);
+            await store.repair('files', Stream.fromIterable(const []));
+            await store.startSweep('files');
+            expect(await store.anyRecoveryUnfinished(), isFalse);
+          },
+        );
+
+        test(
+          'a write and a delete committed before a sweep began, whose files change after its listing, are left to the journal',
+          () async {
+            // Edge case E12, from the other side: a write and a delete committed before
+            // the sweep began have no change note of their own. The mark notes every
+            // key owed as changed, so the write's file landing after the listing, the
+            // delete's file going after it, and both notes cleared before the page is
+            // committed, leave the journal's records as they are.
             await store.repair(
               'files',
-              Stream.fromIterable(files(1200)),
-              pageSize: 100,
-              stop: () => true,
+              Stream.fromIterable([
+                DataEntry(key: 'd', size: 3, modified: at(0)),
+              ]),
             );
-            expect((await other.repairState('files')).heldElsewhere, isFalse);
-            final report = await other.repair(
+            final written = await store.commitStaged(
               'files',
-              Stream.fromIterable(files(1200)),
+              info('w', size: 3),
+              staged: 's-w',
             );
-            expect(report, const RepairReport(added: 1200));
+            final deleted = await store.removeLogged('files', 'd');
+            expect(await store.startSweep('files'), isTrue);
+            Stream<DataEntry> listing() async* {
+              // Taken before either file changed: d is there, w is not yet.
+              yield DataEntry(key: 'd', size: 3, modified: at(0));
+              await store.clearOperations([written, deleted]);
+            }
+
+            final report = await store.repair('files', listing());
+            expect(report.dropped, 0);
+            expect(report.added, 0);
+            expect((await store.get('files', 'w'))?.size, 3);
+            expect(await store.get('files', 'd'), isNull);
           },
         );
 
-        test(
-          'the lease of a runner that died runs out, and the repair is taken over where it stopped',
-          () async {
-            final release = Completer<void>();
-            // The first runner takes a page, then never writes another: killed.
-            unawaited(store.repair('files', held(release, 300), pageSize: 1));
-            while ((await other.repairState('files')).cursor == null) {
-              await Future<void>.delayed(const Duration(milliseconds: 5));
-            }
-            otherNow = t0.add(repairLease + const Duration(seconds: 1));
-            expect((await other.repairState('files')).heldElsewhere, isFalse);
-            final report = await other.repair(
-              'files',
-              Stream.fromIterable(files(300)),
-            );
-            expect(report, const RepairReport(added: 300));
-            expect((await other.repairState('files')).done, isTrue);
-            // The first, woken, finds the repair is no longer its own, and stops
-            // without writing.
-            release.complete();
-            await Future<void>.delayed(const Duration(milliseconds: 50));
-            expect(await store.count('files'), 300);
-            expect((await store.repairState('files')).done, isTrue);
-          },
-        );
-
-        test(
-          'a caller that knows no other runner is alive takes a lease that is still fresh',
-          () async {
-            final release = Completer<void>();
-            final dead = store.repair('files', held(release, 300), pageSize: 1);
-            while ((await other.repairState('files')).cursor == null) {
-              await Future<void>.delayed(const Duration(milliseconds: 5));
-            }
-            expect((await other.repairState('files')).heldElsewhere, isTrue);
-            final report = await other.repair(
-              'files',
-              Stream.fromIterable(files(300)),
-              takeOver: true,
-            );
-            expect(report, const RepairReport(added: 300));
-            release.complete();
-            await dead;
-            expect(await store.count('files'), 300);
-          },
-        );
-
-        test(
-          'a lease that ends further ahead than a lease is long is taken for one that ran out',
-          () async {
-            final release = Completer<void>();
-            final running = store.repair(
-              'files',
-              held(release, 3),
-              pageSize: 1,
-            );
-            while ((await other.repairState('files')).cursor == null) {
-              await Future<void>.delayed(const Duration(milliseconds: 5));
-            }
-            // The other connection's clock is a day behind (it was put back).
-            otherNow = t0.subtract(const Duration(days: 1));
-            expect((await other.repairState('files')).heldElsewhere, isFalse);
-            release.complete();
-            await running;
-          },
-        );
+        test('a mark during a sweep makes it a repair after a loss', () async {
+          await store.repair('files', Stream.fromIterable(const []));
+          await store.startSweep('files');
+          await store.markRepairNeeded('files');
+          expect((await store.repairState('files')).sweep, isFalse);
+        });
       });
 
       test(
@@ -1351,62 +1393,6 @@ void runStoreBattery(Engine engine) {
           expect((await store.repairState('files')).done, isTrue);
         },
       );
-
-      group('nextToCheck', () {
-        String key3(int i) => 'k${i.toString().padLeft(3, '0')}';
-
-        setUp(() async {
-          await store.repair('files', Stream.fromIterable(const []));
-          for (var i = 0; i < 600; i++) {
-            await store.commit('files', info(key3(i), size: 1));
-          }
-        });
-
-        List<String> keysOf(List<ObjectInfo> infos) => [
-          for (final info in infos) info.key,
-        ];
-
-        test(
-          'goes round the partition in turn, and remembers where across opens',
-          () async {
-            expect(keysOf(await store.nextToCheck('files', 256)), [
-              for (var i = 0; i < 256; i++) key3(i),
-            ]);
-            expect(keysOf(await store.nextToCheck('files', 256)), [
-              for (var i = 256; i < 512; i++) key3(i),
-            ]);
-            await store.close();
-            store = await IdbFileMetadataStore.open(
-              factory,
-              'meta.db',
-              now: () => now,
-            );
-            // The last 88, then round again from the first.
-            expect(keysOf(await store.nextToCheck('files', 256)), [
-              for (var i = 512; i < 600; i++) key3(i),
-              for (var i = 0; i < 168; i++) key3(i),
-            ]);
-          },
-        );
-
-        test('gives nothing while the repair is pending', () async {
-          await store.markRepairNeeded('files');
-          expect(await store.nextToCheck('files', 256), isEmpty);
-        });
-
-        test('starts again from the first after a repair', () async {
-          await store.nextToCheck('files', 256);
-          await store.markRepairNeeded('files');
-          await store.repair(
-            'files',
-            Stream.fromIterable([
-              for (var i = 0; i < 600; i++)
-                DataEntry(key: key3(i), size: 1, modified: at(0)),
-            ]),
-          );
-          expect((await store.nextToCheck('files', 1)).single.key, key3(0));
-        });
-      });
 
       test('adopt makes the record of one file, once', () async {
         final file = DataEntry(key: 'k', size: 9, modified: at(5));

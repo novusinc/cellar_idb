@@ -12,6 +12,7 @@ export 'src/sqlite/guarded_open.dart'
 export 'src/sqlite/guarded_database_factory.dart'
     show DatabaseDowngradeRefused, GuardedDatabaseFactory;
 export 'src/sqlite/snapshot_file.dart' show MetadataSnapshotter, snapshotFormat;
+export 'src/repair_lock_io.dart' show FileRepairLock;
 export 'src/sqlite/sqlite_file_inspection.dart'
     show
         SqliteFileInspection,

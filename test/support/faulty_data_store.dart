@@ -14,10 +14,15 @@ class Killed implements Exception {
 /// the storage, for the next "process" (another store over the same storage) to find.
 class FaultyDataStore implements DataStore {
   /// A store that does what [inner] does until it is told to die.
-  FaultyDataStore(this.inner);
+  FaultyDataStore(this.inner, {this.stagedClock});
 
   /// The store that does the work.
   final DataStore inner;
+
+  /// The clock the dates of staged objects are given on, when it is not the disk's: a
+  /// test whose clock runs ahead of the disk's dates what was staged on it, so that a
+  /// staging is as old by the test's clock as it is by the disk's.
+  final DateTime Function(DateTime onDisk)? stagedClock;
 
   /// Die at the next promotion, before it happens.
   bool dieOnPromote = false;
@@ -106,9 +111,19 @@ class FaultyDataStore implements DataStore {
   }
 
   @override
-  Future<List<StagedObject>> listStaged() {
+  Future<List<StagedObject>> listStaged() async {
     _alive();
-    return inner.listStaged();
+    final listed = await inner.listStaged();
+    final clock = stagedClock;
+    if (clock == null) return listed;
+    return [
+      for (final staged in listed)
+        StagedObject(
+          id: staged.id,
+          size: staged.size,
+          modified: clock(staged.modified),
+        ),
+    ];
   }
 
   @override
@@ -165,6 +180,12 @@ class FaultyDataStore implements DataStore {
   Future<List<DataEntry>> list(String prefix) {
     _alive();
     return inner.list(prefix);
+  }
+
+  @override
+  Stream<DataEntry> listInOrder({String prefix = '', String? after}) {
+    _alive();
+    return inner.listInOrder(prefix: prefix, after: after);
   }
 
   @override

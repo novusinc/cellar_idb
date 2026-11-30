@@ -61,6 +61,46 @@ void main() {
   );
 
   test(
+    'a repair lock held by a process that is killed is free at once',
+    () async {
+      // RepairLock's promise: no lock outlives its holder, with no timer.
+      final process = await Process.start(Platform.resolvedExecutable, [
+        'run',
+        'test/support/kill_child.dart',
+        dir.path,
+        'hold-lock',
+      ]);
+      unawaited(process.stderr.drain<void>());
+      await process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .firstWhere((line) => line == 'held')
+          .timeout(const Duration(minutes: 2));
+      final lock = FileRepairLock(dir.path);
+      expect(
+        await lock.run(
+          'partition',
+          until: Future<void>.delayed(const Duration(milliseconds: 300)),
+          () async => true,
+        ),
+        isNull,
+        reason: 'held by the other process the whole time it waited',
+      );
+      process.kill(ProcessSignal.sigkill);
+      await process.exitCode;
+      final watch = Stopwatch()..start();
+      expect(
+        await lock.run('partition', until: Completer<void>().future, () async {
+          return true;
+        }),
+        isTrue,
+      );
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    },
+    skip: Platform.isWindows ? 'no SIGKILL' : null,
+  );
+
+  test(
     'a kill in the middle of a transaction is rolled back at the next open, and the database is kept',
     () async {
       await runAndKill('mid-transaction', (l) => l == 'in the middle');

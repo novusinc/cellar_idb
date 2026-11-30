@@ -86,7 +86,7 @@ class OpenedMetadata {
     // snapshot before its records are back".
     var waitingForFirstRepair = isNew;
     snapshotter.holdWhile = () async {
-      if (await store.anyRepairUnfinished()) return true;
+      if (await store.anyRecoveryUnfinished()) return true;
       if (waitingForFirstRepair) {
         if (!await store.anyRepairRecorded()) return true;
         waitingForFirstRepair = false;
