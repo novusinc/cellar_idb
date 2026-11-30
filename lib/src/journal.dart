@@ -181,6 +181,10 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// (not marked again, not finished by another), so the result is right however many
   /// run at once; the caller's lock is what keeps it to one. The report is of the whole
   /// repair, every run of it.
+  ///
+  /// [onDamaged] is told of each record the repair dropped as damaged (a checksummed
+  /// record whose file has another size), with the note it wrote for the key's file: the
+  /// caller settles it (deletes the file), and an open settles it after a crash.
   Future<RepairReport> repairFrom(
     String partition,
     Stream<DataEntry> Function(String? after) listing, {
@@ -188,6 +192,7 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
     int pageSize,
     bool Function()? stop,
     void Function(RepairState state)? onProgress,
+    void Function(String key, int note)? onDamaged,
   });
 
   /// Where the repair of [partition] stands in this database. A partition that was

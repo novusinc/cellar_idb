@@ -111,6 +111,7 @@ class DyingMetadataStore implements JournaledMetadataStore {
     int pageSize = IdbFileMetadataStore.repairPageSize,
     bool Function()? stop,
     void Function(RepairState state)? onProgress,
+    void Function(String key, int note)? onDamaged,
   }) => _alive(
     () => inner.repairFrom(
       partition,
@@ -120,6 +121,7 @@ class DyingMetadataStore implements JournaledMetadataStore {
       // A kill stops the walk at its next page, as it stops everything else.
       stop: () => dead || (stop?.call() ?? false),
       onProgress: onProgress,
+      onDamaged: onDamaged,
     ),
   );
 

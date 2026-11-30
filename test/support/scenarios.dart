@@ -465,12 +465,11 @@ Future<void> runSession(
   final errors = <(Object, StackTrace)>[];
   final tabCount = random.nextInt(3) == 0 ? 2 : 1;
   final pause = Duration(milliseconds: random.nextInt(3));
-  // Half the sessions sweep at every look (an open, a timed pass), a page or a few a
-  // step, beside the callers; the others rest a day between sweeps.
+  // Every open sweeps the whole partition, beside the callers; half the sessions sweep
+  // again at every timed pass, the others rest a day between sweeps.
   final sweepEvery = random.nextBool()
       ? Duration.zero
       : const Duration(days: 1);
-  final sweepPages = 1 + random.nextInt(3);
   final killAt = random.nextInt(100) < 35
       ? (tab: random.nextInt(tabCount), op: random.nextInt(60))
       : null;
@@ -511,7 +510,6 @@ Future<void> runSession(
         staleAfter: const Duration(minutes: 1),
         repairPause: pause,
         sweepEvery: sweepEvery,
-        sweepPagesPerStep: sweepPages,
         now: now,
         onError: (error, stackTrace) => errors.add((error, stackTrace)),
       );
@@ -626,7 +624,7 @@ Future<void> operate(
 
   if (roll >= 94 && roll < 97) {
     // A timed pass of the lifecycle: what a process that died left, the oldest
-    // records, and a step of the sweep, beside the callers.
+    // records, and the sweep when it is due, beside the callers.
     await backend.reconcile('');
     return;
   }

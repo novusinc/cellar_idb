@@ -65,7 +65,6 @@ class ComposedBackend
     required this._repairPause,
     required this._repairLock,
     required this._sweepEvery,
-    required this._sweepPagesPerStep,
     required this._now,
     required this._checkEveryRead,
     this._onError,
@@ -103,14 +102,16 @@ class ComposedBackend
   /// how far it got, and takes up from there the next time the application runs.
   /// [repaired] completes when it is done, and [onRepaired] is told.
   ///
-  /// **A sweep, a little at a time, when it is not.** Files removed or added from
-  /// outside are found by a sweep: the same walk as a repair, begun at most every
-  /// [sweepEvery] and run [sweepPagesPerStep] pages at a time, at each open and each
-  /// timed pass ([reconcile]), so a phone, which runs it only while the application is
-  /// used, gets through any partition over a few sessions, with one folder's names in
-  /// memory. With [checkOnOpen], the default, `open` also looks at the
-  /// [reconcileSample] oldest records before it returns, which a purge of a cache folder
-  /// takes first, and a step of the sweep runs in the background ([checked]).
+  /// **A sweep at every open, when it is not.** Files removed or added from outside are
+  /// found by a sweep: the same walk as a repair, of the whole partition. With
+  /// [checkOnOpen], the default, `open` looks at the [reconcileSample] oldest records
+  /// before it returns (a purge of a cache folder takes those first), and then sweeps
+  /// the whole partition in the background ([checked]), with [repairPause] between its
+  /// pages: the backend is used meanwhile, and nothing waits for it. Its cost is a
+  /// listing of every file, however recently the last sweep ran: measured on a Mac, about
+  /// 1.5 s for 10,000 files laid out a folder a file. A timed pass ([reconcile]) takes up
+  /// a sweep the application closed in the middle of, and begins one when the last
+  /// finished more than [sweepEvery] ago, for an application left open for days.
   ///
   /// **A checksum in each record.** A write sums its bytes (CRC-32) as they are staged,
   /// and a whole read (`read`, `readStream`, the source of a `copy`) is checked
@@ -129,7 +130,6 @@ class ComposedBackend
     Duration repairPause = Duration.zero,
     RepairLock? repairLock,
     Duration sweepEvery = const Duration(days: 1),
-    int sweepPagesPerStep = 5,
     bool checkOnOpen = true,
     bool checkEveryRead = false,
     DateTime Function()? now,
@@ -146,7 +146,6 @@ class ComposedBackend
       repairPause: repairPause,
       repairLock: repairLock ?? defaultRepairLock(),
       sweepEvery: sweepEvery,
-      sweepPagesPerStep: sweepPagesPerStep,
       now: now ?? DateTime.now,
       checkEveryRead: checkEveryRead,
       onError: onError,
@@ -161,7 +160,7 @@ class ComposedBackend
       backend._startRepair();
     } else if (checkOnOpen) {
       await backend._checkOldest();
-      backend._checking = backend._sweepStep();
+      backend._checking = backend._sweep(atOpen: true);
     }
     return backend;
   }
@@ -178,7 +177,6 @@ class ComposedBackend
   final Duration _repairPause;
   final RepairLock _repairLock;
   final Duration _sweepEvery;
-  final int _sweepPagesPerStep;
   final DateTime Function() _now;
   final void Function(Object error, StackTrace stackTrace)? _onError;
   final void Function(String key)? _onLost;
@@ -191,11 +189,10 @@ class ComposedBackend
   bool _recoveryPending = false;
   Future<RepairReport?>? _repairing;
 
-  /// Completes when the repair, or the step of a sweep, that is running here has
-  /// finished, with what the whole repair did when it is done; at once, with null,
-  /// when none is running here. One that fails, is stopped by [dispose], ends its
-  /// step, or is run by another tab or process, completes with null, and is taken up
-  /// again at the next open or timed pass.
+  /// Completes when the repair, or the sweep, that is running here has finished, with
+  /// what it did; at once, with null, when none is running here. One that fails, is
+  /// stopped by [dispose], or is run by another tab or process, completes with null,
+  /// and is taken up again at the next open or timed pass.
   Future<RepairReport?> get repaired => _repairing ?? Future.value();
 
   /// How many times one start of the repair begins again after being marked needed
@@ -208,8 +205,8 @@ class ComposedBackend
   /// The name of the partition's lock: its database and itself.
   String get _lockName => 'cellar_idb:${_metadata.databaseName}:$partition';
 
-  /// Starts the partition's repair in the background (all of it, after a loss; a step,
-  /// for a sweep), or does nothing when one runs here.
+  /// Starts the partition's repair in the background, all of it (after a loss, or a
+  /// sweep), or does nothing when one runs here.
   void _startRepair() {
     if (_repairing != null || isDisposed) return;
     _repairing = () async {
@@ -218,24 +215,25 @@ class ComposedBackend
           var state = await _metadata.repairState(partition);
           _recoveryPending = !state.done && !state.sweep;
           if (state.done) return _finished(state);
-          final sweep = state.sweep;
-          var pages = 0;
           // One runner across tabs and processes (RepairLock: the work is not done
           // twice; no record depends on it).
           final ran = await _repairLock.run(
             _lockName,
             until: _gone.future,
             () async {
+              // Done once the files it found damaged are gone too.
+              final settling = <Future<void>>[];
               await _metadata.repairFrom(
                 partition,
                 // Listed when the store asks, from where the repair stopped: after the
                 // repair it is for was marked (edge case E14), and only what is left.
                 (after) => _data.listInOrder(after: after),
                 pause: _repairPause,
-                stop: () =>
-                    isDisposed || (sweep && pages >= _sweepPagesPerStep),
-                onProgress: (_) => pages++,
+                stop: () => isDisposed,
+                onDamaged: (key, note) =>
+                    settling.add(_settleDamaged(key, note)),
               );
+              await Future.wait(settling);
               return true;
             },
           );
@@ -245,8 +243,6 @@ class ComposedBackend
           _recoveryPending = !state.done && !state.sweep;
           if (state.done) return _finished(state);
           if (isDisposed) return null;
-          // A sweep's step is over; the next open or timed pass takes the next one.
-          if (sweep && state.sweep && pages >= _sweepPagesPerStep) return null;
           // Marked needed again while it ran (edge case E14): again, with a new
           // listing, since the old one may be from before the mark.
         }
@@ -261,21 +257,38 @@ class ComposedBackend
     }();
   }
 
+  /// A repair dropped the record of [key] as damaged (its file's size is not the one
+  /// summed, edge case E38) and wrote [note]: the file goes now, through the journal
+  /// (an open does it after a crash), and `onLost` is told.
+  Future<void> _settleDamaged(String key, int note) async {
+    _sums.remove(key);
+    _onLost?.call(key);
+    try {
+      await _afterCommit(key: key, note: note);
+    } catch (error, stackTrace) {
+      // The note stays owed: the next open settles it.
+      _onError?.call(error, stackTrace);
+    }
+  }
+
   RepairReport _finished(RepairState state) {
     _recoveryPending = false;
     _onRepaired?.call(state.soFar);
     return state.soFar;
   }
 
-  /// Runs a step of the routine sweep, beginning one when the last finished more than
-  /// [_sweepEvery] ago (the time decides only when to look again, never what is
-  /// found). Edge case E31 (docs/DESIGN.md, section 12). Never throws.
-  Future<void> _sweepStep() async {
+  /// Runs the routine sweep, all of it: [atOpen], always; at a timed pass, when the
+  /// last finished more than [_sweepEvery] ago (the time decides only when to look
+  /// again, never what is found). One the application closed in the middle of goes on
+  /// from where it stopped either way. Edge case E31 (docs/DESIGN.md, section 12): a
+  /// sample of records never finds files removed here and there. Never throws.
+  Future<void> _sweep({required bool atOpen}) async {
     try {
       final state = await _metadata.repairState(partition);
       if (state.done) {
         final last = state.doneAt;
-        if (last != null && _now().difference(last) < _sweepEvery) return;
+        final rested = last != null && _now().difference(last) < _sweepEvery;
+        if (!atOpen && rested) return;
         await _metadata.startSweep(partition);
       }
       _startRepair();
@@ -1182,11 +1195,11 @@ class ComposedBackend
   // - the oldest records, at every open and every timed pass ([_checkOldest]): a purge
   //   of a cache folder takes everything, or the oldest first, so a handful tells at
   //   once, and the partition is repaired (all of it, in the background);
-  // - the sweep ([_sweepStep]): the repair's own walk of every file and record, begun at
-  //   most every `sweepEvery` and run a few pages at every open and every timed pass,
-  //   from where it stopped (kept in the database), so every file and record is compared
-  //   (files added from outside included) however many there are and however short the
-  //   sessions, with one folder's names in memory.
+  // - the sweep ([_sweep]): the repair's own walk of every file and record, all of it, at
+  //   every open, in the background (and at a timed pass a day after the last), so every
+  //   file and record is compared at each start of the application, files added from
+  //   outside included. One cut short by a close goes on from where it stopped (kept in
+  //   the database).
 
   /// How many of the oldest records [open] and [reconcile] look at for a purge. At the
   /// open as well as on a timer: edge case E30 (docs/DESIGN.md, section 12), the OS
@@ -1195,18 +1208,18 @@ class ComposedBackend
   /// closed are noticed at the next open".
   static const int reconcileSample = 16;
 
-  /// The step of the sweep that [open] started in the background, if it is going.
+  /// The sweep that [open], or a timed pass, started in the background, if it is going.
   Future<void>? _checking;
 
-  /// Completes when the step of the sweep that [open] started is done.
+  /// Completes when the sweep that [open], or the last timed pass, started is done.
   Future<void> get checked => _checking ?? Future.value();
 
   /// Called by the lifecycle before each timed pass. The journal keeps the files and
   /// the records in sync, so there is nothing to compare; this does what only time
   /// reveals. It finishes what a process that died (another tab) left owed for more
   /// than a minute, looks at the oldest records for a purge ([_checkOldest]), takes up
-  /// a repair that was cut short or failed, and runs a step of the sweep
-  /// ([_sweepStep]).
+  /// a repair that was cut short or failed, and starts the sweep in the background when it
+  /// is due ([_sweep]), without waiting for it ([checked] does).
   @override
   Future<void> reconcile(String prefix) async {
     checkNotDisposed();
@@ -1221,7 +1234,7 @@ class ComposedBackend
       _recoveryPending = true;
       _startRepair();
     } else {
-      await _sweepStep();
+      _checking = _sweep(atOpen: false);
     }
   }
 

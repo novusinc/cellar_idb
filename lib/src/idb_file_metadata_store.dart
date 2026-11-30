@@ -1230,6 +1230,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     int pageSize = repairPageSize,
     bool Function()? stop,
     void Function(RepairState state)? onProgress,
+    void Function(String key, int note)? onDamaged,
   }) async {
     // One at a time for a partition: a second caller gets the run in hand, and its
     // listing is never asked for.
@@ -1242,6 +1243,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       pageSize: pageSize,
       stop: stop,
       onProgress: onProgress,
+      onDamaged: onDamaged,
     );
     _repairing[partition] = run;
     try {
@@ -1260,6 +1262,7 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     required int pageSize,
     required bool Function()? stop,
     required void Function(RepairState state)? onProgress,
+    void Function(String key, int note)? onDamaged,
   }) async {
     // Where the repair stands, read before the listing is asked for: the listing is
     // from after this generation began (edge case E14), and each page checks the
@@ -1319,9 +1322,13 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       var snapshotRead = false;
       final page = <_Step>[];
 
+      final damaged = <(String, int)>[];
+
       /// Does the steps of a page in one transaction, with how far that is. Returns
       /// false, having changed nothing, when this runner no longer holds the repair.
       Future<bool> commitPage(String upTo, {bool done = false}) async {
+        // The page's damaged keys, told once its transaction has committed.
+        damaged.clear();
         // The snapshot is read before the transaction opens: a browser ends one that
         // waits for anything but its own requests (edge case E21).
         if (!snapshotRead && page.any((step) => step.record == null)) {
@@ -1402,10 +1409,26 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
           } else {
             final record = Map<String, Object?>.of(_asMap(raw));
             final size = record['size']! as int;
+            if (size != file.size && record['checksum'] != null) {
+              // Bytes of another size than the ones summed: damaged (torn, or changed
+              // from outside), as a whole read would find them. The record goes, with a
+              // note that the key's file is owed, which the caller settles (the file is
+              // deleted) and an open settles after a crash.
+              //
+              // Edge case E38 (docs/DESIGN.md, section 12): taking the file's size, as
+              // for a record with no checksum, dropped the checksum with it, and the
+              // torn bytes were read back as the object. Found when the sweep came to
+              // run at every open; guarded by "a sweep takes a file of another size than
+              // its summed bytes for damage: the object goes".
+              await store.delete([partition, key]);
+              dropped++;
+              bytes -= size;
+              count--;
+              damaged.add((key, await _note(txn, partition, key: key)));
+              continue;
+            }
             if (size != file.size) {
-              // The bytes are the truth about size and time; the checksum was of other
-              // bytes, and nothing has summed these.
-              record.remove('checksum');
+              // The bytes are the truth about size and time (nothing summed them).
               record['size'] = file.size;
               record['lastModified'] = file.modified
                   .toUtc()
@@ -1442,6 +1465,10 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         if (done) await changed.delete(_prefixRange(partition, ''));
         await txn.completed;
         page.clear();
+        for (final (key, note) in damaged) {
+          onDamaged?.call(key, note);
+        }
+        damaged.clear();
         onProgress?.call(_toRepairState(next));
         return true;
       }

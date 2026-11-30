@@ -1056,8 +1056,9 @@ void runStoreBattery(Engine engine) {
       );
 
       test(
-        'a repair that finds a file of another size drops the checksum, which was of other bytes',
+        'a repair that finds a file of another size than its summed bytes drops the record, with a note, and says so',
         () async {
+          // Edge case E38.
           await store.repair('files', Stream.fromIterable(const []));
           await store.commitStaged(
             'files',
@@ -1065,19 +1066,28 @@ void runStoreBattery(Engine engine) {
             staged: 's1',
             checksum: 7,
           );
+          await store.commitStaged('files', info('n', size: 3), staged: 's2');
           await store.clearOperations([
             for (final o in await store.owedOperations('files')) o.id,
           ]);
           await store.markRepairNeeded('files');
-          await store.repair(
+          final damaged = <(String, int)>[];
+          final report = await store.repairFrom(
             'files',
-            Stream.fromIterable([
+            (_) => Stream.fromIterable([
               DataEntry(key: 'k', size: 5, modified: at(9)),
+              DataEntry(key: 'n', size: 5, modified: at(9)),
             ]),
+            onDamaged: (key, note) => damaged.add((key, note)),
           );
-          final entry = (await store.entry('files', 'k'))!;
-          expect(entry.info.size, 5);
-          expect(entry.checksum, isNull);
+          expect(report.dropped, 1);
+          expect(await store.entry('files', 'k'), isNull);
+          expect([for (final (key, _) in damaged) key], ['k']);
+          final owed = await store.owedOperations('files');
+          expect([for (final o in owed) (o.key, o.id)], [damaged.single]);
+          // One never summed takes the file's size, as before there was a checksum.
+          expect((await store.get('files', 'n'))!.size, 5);
+          expect(await store.totalBytes(partition: 'files'), 5);
         },
       );
 

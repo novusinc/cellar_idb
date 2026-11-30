@@ -36,6 +36,9 @@ class CountingData extends FaultyDataStore {
 
   int lists = 0;
 
+  /// Where the last listing in key order began: after this key.
+  String? lastAfter;
+
   /// Run once, while the next listing is being taken: after `list` has listed and
   /// before it hands the listing back, or after `listInOrder` has begun and before
   /// its first entry.
@@ -85,6 +88,7 @@ class CountingData extends FaultyDataStore {
   @override
   Stream<DataEntry> listInOrder({String prefix = '', String? after}) async* {
     lists++;
+    lastAfter = after;
     var hook = afterNextList;
     afterNextList = null;
     await for (final entry in super.listInOrder(prefix: prefix, after: after)) {
@@ -729,23 +733,21 @@ void runBackendBattery(
     );
 
     group('the sweep', () {
-      /// A backend whose sweep is due at every look, [pages] pages a step.
-      Future<ComposedBackend> sweeping({int pages = 5}) async {
+      /// The application opened again: a backend that sweeps at its open.
+      Future<void> reopen({Duration pause = Duration.zero}) async {
         await backend.dispose();
-        return backend = await ComposedBackend.open(
+        backend = await ComposedBackend.open(
           partition: 'files',
           data: data,
           metadata: metadata,
           now: () => clock,
           onLost: lost.add,
-          sweepEvery: Duration.zero,
-          sweepPagesPerStep: pages,
-          checkOnOpen: false,
+          repairPause: pause,
         );
       }
 
       test(
-        'finds files removed from outside here and there, and a file added',
+        'at the open, finds files removed from outside here and there, and a file added',
         () async {
           for (var i = 0; i < 600; i++) {
             await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
@@ -755,10 +757,11 @@ void runBackendBattery(
             await data.delete(key);
           }
           await data.write('k999', bytes(7));
-          await sweeping();
-          await backend.reconcile('');
+          await reopen();
+          await backend.checked;
           final state = await metadata.repairState('files');
           expect(state.done, isTrue);
+          expect(state.sweep, isTrue);
           expect(state.soFar.dropped, 3);
           expect(state.soFar.added, 1);
           expect(await backend.list(''), hasLength(598));
@@ -766,55 +769,118 @@ void runBackendBattery(
         },
       );
 
+      test('at the open, sweeps the whole partition, however many pages', () async {
+        for (var i = 0; i < 400; i++) {
+          await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+        }
+        // 300 records to drop: six pages of 50 writes, more than a step used to be.
+        // Not the oldest, which the open looks at first (a loss there is a repair
+        // after a loss, not a sweep).
+        for (var i = 100; i < 400; i++) {
+          await data.delete('k${i.toString().padLeft(3, '0')}');
+        }
+        await reopen();
+        await backend.checked;
+        expect((await metadata.repairState('files')).soFar.dropped, 300);
+        expect(await backend.list(''), hasLength(100));
+      });
+
       test(
-        'goes on from where it stopped, a step at each look, listing only what is left',
+        'one the application closed in the middle of goes on at the next open from where it stopped',
         () async {
-          for (var i = 0; i < 2500; i++) {
-            await data.write('k${i.toString().padLeft(4, '0')}', bytes(3));
+          for (var i = 0; i < 400; i++) {
+            await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
           }
-          // Records for them: a repair after a loss.
-          await metadata.markRepairNeeded('files');
-          await backend.reconcile('');
-          await backend.repaired;
-          await sweeping(pages: 1);
-          data.lists = 0;
-          final cursors = <String?>[];
-          for (var look = 0; look < 10; look++) {
-            await backend.reconcile('');
-            final state = await metadata.repairState('files');
-            cursors.add(state.cursor);
-            if (state.done) break;
+          for (var i = 100; i < 400; i++) {
+            await data.delete('k${i.toString().padLeft(3, '0')}');
           }
-          // 2,500 keys at 1,000 a page: three steps, each listing after the last.
-          expect(cursors, hasLength(3));
-          expect(cursors.first, isNotNull);
-          expect(cursors.last, isNull, reason: 'done');
-          expect(data.lists, 3);
+          await reopen(pause: const Duration(milliseconds: 20));
+          while ((await metadata.repairState('files')).cursor == null) {
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          await backend.dispose();
+          final cut = await metadata.repairState('files');
+          expect(cut.done, isFalse);
+          await reopen();
+          await backend.checked;
+          expect(
+            data.lastAfter,
+            cut.cursor,
+            reason: 'listed only what is left',
+          );
           expect((await metadata.repairState('files')).done, isTrue);
+          expect(await backend.list(''), hasLength(100));
         },
       );
 
-      test('the open takes a step in the background', () async {
+      test(
+        'takes a file of another size than its summed bytes for damage: the object goes',
+        () async {
+          // Edge case E38: a torn file is not taken for a new version of the object.
+          await backend.write('k', bytes(100, 1));
+          await data.inner.write(
+            'k',
+            Uint8List.sublistView(bytes(100, 1), 0, 60),
+          );
+          await reopen();
+          await backend.checked;
+          await backend.flush();
+          expect(await backend.head('k'), isNull);
+          expect(await data.exists('k'), isFalse);
+          expect(lost, ['k']);
+          await expectInSync(data, metadata);
+        },
+      );
+
+      test(
+        'takes the size of a file whose bytes were never summed (an import)',
+        () async {
+          await backend.importFile('k', await outside!.create(bytes(100, 1)));
+          await data.inner.write('k', bytes(60, 2));
+          await reopen();
+          await backend.checked;
+          expect((await backend.head('k'))!.size, 60);
+          expect(await backend.read('k'), bytes(60, 2));
+        },
+        skip: outside == null ? 'a browser has no paths to import' : false,
+      );
+
+      test(
+        'a timed pass begins one only sweepEvery after the last finished',
+        () async {
+          await backend.write('k', bytes(1));
+          await reopen();
+          await backend.checked;
+          data.lists = 0;
+          await backend.reconcile('');
+          await backend.checked;
+          expect(data.lists, 0, reason: 'the open swept a moment ago');
+          clock = clock.add(const Duration(days: 1, minutes: 1));
+          await backend.reconcile('');
+          await backend.checked;
+          expect(data.lists, 1, reason: 'a day later');
+        },
+      );
+    });
+
+    test(
+      'an open lists a healthy partition once, in the background, to sweep it; without checkOnOpen, not at all',
+      () async {
         for (var i = 0; i < 40; i++) {
-          await backend.write('k${i.toString().padLeft(2, '0')}', bytes(10));
+          await backend.write('k$i', bytes(10));
         }
         await backend.dispose();
-        await data.delete('k30');
+        data.lists = 0;
         backend = await ComposedBackend.open(
           partition: 'files',
           data: data,
           metadata: metadata,
           now: () => clock,
-          sweepEvery: Duration.zero,
         );
         await backend.checked;
-        expect(await metadata.get('files', 'k30'), isNull);
-        expect(await backend.list(''), hasLength(39));
-      });
-
-      test('rests for sweepEvery once it is done', () async {
-        await backend.write('k', bytes(1));
+        expect(data.lists, 1);
         await backend.dispose();
+        data.lists = 0;
         backend = await ComposedBackend.open(
           partition: 'files',
           data: data,
@@ -822,31 +888,11 @@ void runBackendBattery(
           now: () => clock,
           checkOnOpen: false,
         );
-        data.lists = 0;
-        await backend.reconcile('');
-        expect(data.lists, 0, reason: 'the first repair finished a moment ago');
-        clock = clock.add(const Duration(days: 1, minutes: 1));
-        await backend.reconcile('');
-        expect(data.lists, 1, reason: 'a day later');
-      });
-    });
-
-    test('an open of a healthy partition lists nothing', () async {
-      for (var i = 0; i < 40; i++) {
-        await backend.write('k$i', bytes(10));
-      }
-      await backend.dispose();
-      data.lists = 0;
-      backend = await ComposedBackend.open(
-        partition: 'files',
-        data: data,
-        metadata: metadata,
-        now: () => clock,
-      );
-      await backend.repaired;
-      expect(data.lists, 0);
-      expect(await backend.list(''), hasLength(40));
-    });
+        await backend.repaired;
+        expect(data.lists, 0);
+        expect(await backend.list(''), hasLength(40));
+      },
+    );
 
     test(
       'while a lost database is repaired, a delete of an object whose record is not back yet stays deleted',
@@ -1216,6 +1262,8 @@ void runBackendBattery(
 
   group('the checksum', () {
     /// The application closed and opened again: a backend that has checked nothing yet.
+    /// Without the open's sweep, which finds a file of another size by itself: here a
+    /// read is what finds the damage.
     Future<void> nextSession({bool checkEveryRead = false}) async {
       await backend.dispose();
       backend = await ComposedBackend.open(
@@ -1223,6 +1271,7 @@ void runBackendBattery(
         data: data,
         metadata: metadata,
         checkEveryRead: checkEveryRead,
+        checkOnOpen: false,
         now: () => clock,
         onLost: lost.add,
       );
