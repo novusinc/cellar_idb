@@ -193,7 +193,19 @@ class ComposedBackend
   /// what it did; at once, with null, when none is running here. One that fails, is
   /// stopped by [dispose], or is run by another tab or process, completes with null,
   /// and is taken up again at the next open or timed pass.
-  Future<RepairReport?> get repaired => _repairing ?? Future.value();
+  ///
+  /// It waits for a sweep the open or a timed pass has asked for too, though it has not
+  /// begun its repair yet (it reads where the last one stood first, and marks the
+  /// partition). Edge case E39 (docs/DESIGN.md, section 12): it returned at once in that
+  /// moment, and a caller that waited for the sweep then read the records and the totals
+  /// while it was dropping a record between the two. Found by a scenario seed; guarded
+  /// by "repaired waits for a sweep a timed pass asked for, though its repair has not
+  /// begun".
+  Future<RepairReport?> get repaired async {
+    final running = await _repairing;
+    final asked = await _checking;
+    return running ?? asked;
+  }
 
   /// How many times one start of the repair begins again after being marked needed
   /// while it ran, before it leaves the rest to the next pass.
@@ -282,19 +294,20 @@ class ComposedBackend
   /// again, never what is found). One the application closed in the middle of goes on
   /// from where it stopped either way. Edge case E31 (docs/DESIGN.md, section 12): a
   /// sample of records never finds files removed here and there. Never throws.
-  Future<void> _sweep({required bool atOpen}) async {
+  Future<RepairReport?> _sweep({required bool atOpen}) async {
     try {
       final state = await _metadata.repairState(partition);
       if (state.done) {
         final last = state.doneAt;
         final rested = last != null && _now().difference(last) < _sweepEvery;
-        if (!atOpen && rested) return;
+        if (!atOpen && rested) return null;
         await _metadata.startSweep(partition);
       }
       _startRepair();
-      await _repairing;
+      return await _repairing;
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
+      return null;
     }
   }
 
@@ -1209,10 +1222,12 @@ class ComposedBackend
   static const int reconcileSample = 16;
 
   /// The sweep that [open], or a timed pass, started in the background, if it is going.
-  Future<void>? _checking;
+  Future<RepairReport?>? _checking;
 
   /// Completes when the sweep that [open], or the last timed pass, started is done.
-  Future<void> get checked => _checking ?? Future.value();
+  Future<void> get checked async {
+    await _checking;
+  }
 
   /// Called by the lifecycle before each timed pass. The journal keeps the files and
   /// the records in sync, so there is nothing to compare; this does what only time

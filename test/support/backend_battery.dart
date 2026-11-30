@@ -846,6 +846,34 @@ void runBackendBattery(
       );
 
       test(
+        'repaired waits for a sweep a timed pass asked for, though its repair has not begun',
+        () async {
+          // Edge case E39: reconcile returns while the sweep it started is still reading
+          // where the last one stood; repaired used to return at once then.
+          for (var i = 0; i < 120; i++) {
+            await backend.write('k${i.toString().padLeft(3, '0')}', bytes(10));
+          }
+          for (final key in ['k050', 'k060', 'k070']) {
+            await data.delete(key);
+          }
+          await backend.dispose();
+          backend = await ComposedBackend.open(
+            partition: 'files',
+            data: data,
+            metadata: metadata,
+            now: () => clock,
+            sweepEvery: Duration.zero,
+            checkOnOpen: false,
+          );
+          await backend.reconcile('');
+          await backend.repaired;
+          // The sweep has dropped them by now, not later.
+          expect(await metadata.list('files', ''), hasLength(117));
+          expect(await metadata.count('files'), 117);
+        },
+      );
+
+      test(
         'a timed pass begins one only sweepEvery after the last finished',
         () async {
           await backend.write('k', bytes(1));
