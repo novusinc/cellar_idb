@@ -43,14 +43,15 @@ is transactional, is also the **journal** of what the files owe it:
 A process killed after step 2 leaves the note, and `ComposedBackend.open` finishes it before the
 backend is used; one killed before step 2 leaves staged bytes that no record names, which `open`
 discards. Once `open` has returned, every record has its file and every file has its record,
-and nothing lists the partition to find out. A note names a place and not an action, so doing
+and nothing lists the partition to find out (the sweep at each open lists it, to find
+what the outside world changed). A note names a place and not an action, so doing
 one twice, or late, undoes nothing.
 
 **A repair** compares a partition's files with its records, key by key, and changes only
 what differs. It runs whole, in the background, for a database that was lost or failed its
-check, or whose files were purged from outside; and as routine, a **sweep**, once a day
-(`sweepEvery`), a few pages at each open and timed pass while the application is in use,
-so files removed or added from outside here and there are found. It reads the files in key
+check, or whose files were purged from outside; and as routine, a **sweep** of the whole
+partition at every open, in the background (and at a timed pass a day after the last), so
+files removed or added from outside here and there are found. It reads the files in key
 order a folder at a time (`DataStore.listInOrder`), in pages a lookup waits about a
 hundredth of a second for; it writes down how far it got so that an application closed in
 the middle goes on from there; one runner at a time holds a `RepairLock` that the platform

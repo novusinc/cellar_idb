@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-29 (a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-11-29 (a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -15,7 +15,8 @@ commit cannot be one atomic step, so the database, which is transactional, is al
 **journal** of what the files owe it: new bytes are staged where nothing can see them, one
 transaction writes the record and a note that the key's file is owed, and the file is then
 made to match the record. A process killed in between leaves the note, and the next
-open finishes it before the backend is used. Nothing lists a partition in normal use.
+open finishes it before the backend is used. Nothing lists a partition to keep it in sync;
+the one listing is the sweep at each open, which looks for what the outside world changed.
 
 How file systems, caches and storage engines solve the same problem, what that says about
 this design, and the options it suggests, are in [PRIOR_ART.md](PRIOR_ART.md).
@@ -306,7 +307,7 @@ taken for a leftover. Its write then fails with a `WriteError` whose cause is
 previous bytes there (edge case E35).
 
 After `recover`, `open` takes up a repair that is pending (section 6), or, when there is
-none, looks at the sixteen oldest records before it returns, and runs a step of the sweep
+none, looks at the sixteen oldest records before it returns, and sweeps the whole partition
 (section 6) in the background (`checked`).
 
 ## 5. What the journal cannot know
@@ -326,13 +327,17 @@ The journal covers every change the cache makes. It cannot see changes made from
     and the walk is what finds the rest.
   - **The sweep.** Files removed here and there (a cleaner, a user, a partial trim) are
     what no sample of the oldest would see: in a partition of thousands, a sample of
-    sixteen almost never would. So the partition is **repaired as routine**: once a
-    sweep has finished, the next begins `sweepEvery` later (a day by default), and each
-    open and timed pass takes a step of it, `sweepPagesPerStep` pages (5 by default), in
-    the background, from where the last step stopped. It is the repair of section 6, with
-    its exact rules, its cursor in the database and its listing in key order, so a sweep
-    finds every difference there is, not a sample. A partition of 50,000 objects in sync
-    is about 3 s of work in all, spread over the steps of a day or two.
+    sixteen almost never would. So the partition is **repaired as routine, all of it, at
+    every open** (the owner's decision, 2026-11-29), in the background with `repairPause`
+    between its pages, while the backend is used; and at a timed pass when the last sweep
+    finished more than `sweepEvery` ago (a day by default), for an application left open
+    for days. One the application closed in the middle of goes on from where it stopped.
+    It is the repair of section 6, with its exact rules, its cursor in the database and its
+    listing in key order, so a sweep finds every difference there is, not a sample. **Its
+    cost is a listing of every file, however recently the last sweep ran** (the listing is
+    what costs, and it is the same whether anything changed or not): measured on a Mac, 7.4
+    s for 50,000 files laid out a folder a file (`i<fileId>/<md5>`, 50,001 folders read),
+    and 1.5 to 2.7 s for the same files in one folder.
 
   The open looks too, because the OS clears caches while the application is closed, and
   the lifecycle's first timed pass comes an hour after the open, which a short session
@@ -358,9 +363,12 @@ The journal covers every change the cache makes. It cannot see changes made from
   removed from outside found a purge (section 5). It runs whole, in the background, from
   the open; while it is unfinished, lookups adopt files whose records are not back yet,
   and the snapshot is not written.
-- **A sweep**, the routine one (section 5): begun `sweepEvery` after the last finished,
-  only on a partition in sync (`startSweep`), and run a few pages at each open and timed
-  pass. A mark during a sweep makes it a repair after a loss.
+- **A sweep**, the routine one (section 5): at every open, and at a timed pass a day after
+  the last, only on a partition in sync (`startSweep`), all of it, in the background. A
+  mark during a sweep makes it a repair after a loss. A sweep that finds a file of another
+  size than its record's summed bytes takes it for damage (edge case E38): the record goes
+  with a note, and the backend deletes the file through the journal. A record whose bytes
+  were never summed (an import) takes the file's size, as before there was a checksum.
 
 Whether one is pending is a row of the database (`repairs`): a partition with no row is
 pending from the start, which is exactly what a new database looks like, so nothing has to
@@ -384,7 +392,7 @@ nothing. After a lost database every file is without a record, so every record i
 ### Changes the cache makes while it walks
 
 The walk reads the files in key order as it goes (`listInOrder`, folder by folder), and
-the walk of a large partition takes minutes, or the steps of a day, while the application
+the walk of a large partition takes seconds or minutes, while the application
 goes on writing and deleting; the journal settles a change and clears its note in about a
 second. So when the walk reaches a key, what the listing said of it may describe a file the
 cache has since replaced or deleted. Two cases, each now a test:
@@ -482,7 +490,7 @@ stop at its first page after the first finished (a test runs two at once).
   with. An application that is closed in the middle goes on **after that key** at the next
   open; it does not start again. A test kills the process during a repair of 40,000 files
   and checks that the second run begins past where the first stopped. An application that
-  is open for a few seconds at a time still finishes it, a few pages a session.
+  is open for a few seconds at a time still finishes it, over a few sessions.
 - **It runs in the background.** `ComposedBackend.open` starts it and returns; `repaired`
   completes when it is done.
 
@@ -515,10 +523,9 @@ them, a repair of 0.3 to 3 s here.
 
 **Energy.** A repair after a loss is the figures above, once per loss; a pause between
 pages (`repairPause`) spreads it and does not reduce it. Pages smaller than 50 would cost
-more, since each is a flush of the disk. The sweep is a partition in sync walked once a
-day by default (3 s for 50,000 objects here, mostly the listing), in steps of a few pages
-while the application is in use; `sweepEvery` trades how soon a file removed from outside
-is found for that work.
+more, since each is a flush of the disk. The sweep is a partition in sync walked at every
+open (7.4 s for 50,000 objects a folder each here, nearly all of it the listing), in the
+background; `checkOnOpen: false` leaves it to the timed passes, a day apart.
 
 ### Why a page is 50 writes
 
@@ -549,13 +556,21 @@ The walk reads the files with `DataStore.listInOrder(after:)` (the fork's PR #36
 folder at a time, each folder's entries sorted with a folder sorting as `name/` (so the
 keys come out in the order of strings, the database's order), folders that lie wholly
 before `after` skipped without being read. A run that is resumed lists only what is left;
-only one folder's names are in memory at once; and a folder that is removed while the walk
-is in it (a sign-out) is empty, not an error (found by a scenario seed). Measured over
-50,000 files laid out as this application does (`user/<uid>/<fileId>/<md5>`,
-`tool/bench_listing_memory.dart`): the whole listing held, as before, grew the process by
-61 MB; the walk by folders, 14 MB, the largest folder holding 50,000 names. With the
-`<fileId>` folders spread over 256 shards (`user/<uid>/<ab>/<fileId>/…`), it is 5.2 MB,
-the largest folder 256 names; whether to shard the keys is open (section 10).
+and a folder that is removed while the walk is in it (a sign-out) is empty, not an error
+(found by a scenario seed).
+
+**What it holds.** A folder is read whole before it is walked (its names must be sorted),
+and stays held while the walk is inside it. With the application's keys, a folder a file
+(`i<fileId>/<md5>`), the partition's own folder holds one name a file, held for the whole
+walk; each file's folder, one name, is read as the walk reaches it. Measured with the
+fork's `listInOrder` over 50,000 such files: the 50,000 names held and sorted grow the
+process by 13 MB on their own. The walk as first written held more: the listing's 50,000
+entities, each with its whole path, and a sort that made a string at each of some 800,000
+comparisons; the process grew 53 to 58 MB at its peak. It now keeps the names only and
+compares without making anything (PR #36): 37 MB at the peak, the names and the heap's
+high-water mark from 50,000 folders read, which the VM collects as it goes. (The first
+figure given here, 14 MB, came from `tool/bench_listing_memory.dart`'s imitation of the
+walk, not from the walk.) The keys stay unsharded (the owner's decision, 2026-11-29).
 
 ## 7. The snapshot
 
@@ -671,9 +686,13 @@ to measure first.
   package's pin includes; until they merge upstream, they are ours to keep.
 - **In a browser, OPFS's `move()` is not promised to be atomic**, and has no flush; the
   journal is what keeps a key right after a crash.
-- **One folder's names are in memory during a walk** (section 6): 14 MB at 50,000 objects
-  in one user's folder, the layout of today. Sharding the keys (`user/<uid>/<ab>/…`) would
-  make it 5.2 MB; it changes every key, and is the owner's decision.
+- **The partition's folder's names are in memory during a walk** (section 6): 50,000 names
+  grow the process by 13 MB, and the walk peaks at about 37 MB with what it reads on the
+  way. The keys stay unsharded (the owner's decision).
+- **A folder a file makes the sweep slow.** The application's keys (`i<fileId>/<md5>`) put
+  each file in a folder of its own, so a sweep reads 50,001 folders for 50,000 files: 7.4
+  s here, against 1.5 to 2.7 s for the same files in one folder (`i<fileId>.<md5>`). The
+  key layout is the application's.
 - **Two backends over one store** (two tabs) need the caller to serialize operations on one
   key. The app this was built for does, with Web Locks.
 - **The checksum does not see everything** (section 3): `readRange` and `materialize` are
@@ -776,19 +795,19 @@ wrong: each page decides from the database as it is, in its own transaction, and
 slower stops at its next page once the other has finished.
 
 **Does it run every hour?**
-The sweep runs a few pages at each open and each timed pass (cellar's lifecycle, hourly by
-default), and rests `sweepEvery` (a day) once it has finished; so a partition is walked
-once a day, in steps, while the application is in use. A repair after a loss runs whole,
-when the looks find files gone in bulk, when the database is new or failed its check, or
-to finish one that was cut short.
+No. The sweep runs, all of it, at every open, in the background; a timed pass (cellar's
+lifecycle, hourly by default) begins one only a day after the last finished, for an
+application left open that long, and takes up one a close cut short. A repair after a
+loss runs whole, when the looks find files gone in bulk, when the database is new or
+failed its check, or to finish one that was cut short.
 
-**A repair of a partition in sync is cheap. Why not run one at every open?**
-Its database part is cheap (0.22 s for 50,000 records here); listing the files is not
-(about 2 s for 50,000 here, one look at each file's size and time, and several times that
-on a phone), at every launch, while the application starts. It would also find nothing the
-journal has not already kept in sync: only the outside world can put a partition out of
-sync. So the sweep does the same walk once a day, a few pages at each look, instead of at
-every launch; a repair does run at the open when one is pending.
+**Why a whole sweep at every open?**
+The owner's decision (2026-11-29): a few pages at each open could take many sessions to
+get through a large partition, so a file removed from outside could go unnoticed for a
+long time. The cost is a listing of every file at each open, in the background (7.4 s for
+50,000 here, a folder a file; several times that on a phone): the listing is the same
+whether anything changed or not, so sweeping often does not make a sweep shorter. The
+database's part is small (0.22 s for 50,000 records in sync).
 
 **Which differences does a repair put right?**
 A file with no record (it is given one), a record with no file (it is dropped), and a record
@@ -894,3 +913,4 @@ until it did not.
 | E35 | Another process took a staging for a leftover between its commit and its rename: the write was acknowledged with the previous bytes, or none, at the key | `ComposedBackend._failIfLost` (compares the key's size; the write fails with `StagedBytesLost`, and the record and the file at the key go) | a scenario seed | "a write whose staged bytes another process removed fails, and leaves nothing at the key"; "a write whose bytes another settle put in place first succeeds" |
 | E36 | A whole read disagreed with the checksum this backend knew, and the object was judged damaged on that alone: what it knew was stale (another tab wrote the key since), or another tab's record was committed and its rename not done yet (the previous bytes at the key under the new record), and a good object, or a write in flight, was deleted | `ComposedBackend._dropIfDamaged` (the record read again, a rename on its way left alone, the file summed again) | writing the checksum against the cases of E34 | "a read that disagrees with a checksum another tab has replaced is not taken for damage"; "a read while another tab's rename is on its way is not taken for damage" |
 | E37 | A record a repair made took the snapshot's checksum for a file of the same size, which held a later write that happened to be as long: a good object was judged damaged at its next read, and deleted | `IdbFileMetadataStore._adopted` (the checksum only for the same size and the same time) | a scenario seed after a lost database | "a record a repair makes takes its checksum from the snapshot, for the same write only" |
+| E38 | A sweep found a file of another size than its record's summed bytes, took the file's size as it does for any record, dropped the checksum with it, and the torn bytes were read back as the object | `IdbFileMetadataStore._repair` (the record dropped with a note), `ComposedBackend._settleDamaged` (the file deleted through the journal) | the sweep coming to run at every open | "a sweep takes a file of another size than its summed bytes for damage: the object goes"; "a repair that finds a file of another size than its summed bytes drops the record, with a note, and says so" |

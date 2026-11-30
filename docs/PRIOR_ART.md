@@ -210,10 +210,10 @@ tested".
 5. **Memory, now one folder at a time.** A repair listed a partition's files whole and
    sorted: the process grew by about 61 MB while a listing of 50,000 files was held
    (`tool/bench_listing_memory.dart`, macOS), for the whole repair. The fork's
-   `listInOrder` (PR #36) walks one folder at a time, in key order: 14 MB with the
-   application's keys as they are, since one user's folder holds a folder per file id, and
-   5.2 MB with a level of shards (`user/<uid>/<two hex digits>/<fileId>/…`), whose largest
-   folder holds 256 names.
+   `listInOrder` (PR #36) walks one folder at a time, in key order. With the application's
+   keys (a folder a file) the partition's own folder still holds a name a file: 50,000
+   names are 13 MB, and the walk peaks at about 37 MB with what it reads on the way
+   (`DESIGN.md` section 6). The keys stay unsharded (the owner's decision).
 
 ## Our journal next to theirs
 
@@ -329,9 +329,10 @@ E9), but not the repair of a lost database, which can no longer tell from the fi
 version of a key was the live one.
 
 **Chosen (owner, 2026-11-29): A, made incremental** (B was rejected). The repair stays the
-way to recover a lost database. Done: a sweep, the same exact repair run as routine a few
-pages at each open and timed pass, remembering where it is, so that every file and record
-is compared once a day of use (files added from outside included); a listing in key
+way to recover a lost database. Done: a sweep, the same exact repair run as routine, all of
+it at every open (the owner, later the same day; it was a few pages at each open at first),
+remembering where it is if cut short, so that every file and record is compared at every
+open (files added from outside included); a listing in key
 order, one folder's names in memory (point 5); the platforms' own locks in place of the
 timed lease, documented as load-bearing only for "the work is not done twice"; the folder
 flush of point 3, with the barrier on Apple platforms; and the Windows rename of point 4.
