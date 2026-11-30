@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-29 (a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-11-30 (the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -200,6 +200,29 @@ of one key come out as one after the other; each total is written once. If the s
 transaction fails, each write is committed again alone, so only one that fails alone
 fails. Reads of one record that arrive together share a transaction the same way.
 (`Grouped`, in `lib/src/grouped.dart`, does both.)
+
+**The settles of a burst are grouped the same way** (edge case E40). Every file operation
+runs through one queue, one at a time (a settle, a delete's file, the checks for a file
+that is lost or damaged), so a write that arrived while a burst was settling waited for
+all of it. The settles that wait in the queue are now **one entry**: the keys that asked
+before its turn came are settled together, sixteen at a time, each caller released when
+its own key is done, and a key asked for twice is settled once. It is safe because a settle
+makes the file what the record is *now* (E9), so one that runs a little earlier than its
+place in the queue changes nothing; a prefix delete and the checks stay entries of their
+own, which wait for the group to end. A key that fails fails its callers only, its note
+stays owed and the next read does it again (E5). Measured on a Mac over SQLite
+(`tool/bench_burst_latency.dart`, three runs of each, the old and the new taking turns),
+the time until a write is acknowledged, and so readable:
+
+| | Before | Grouped |
+| --- | --- | --- |
+| A write alone | 6.4 to 6.9 ms | 6.2 to 6.8 ms |
+| The last of 10 begun together | 34 to 36 ms | 17 to 21 ms |
+| The last of 20 | 52 to 66 ms | 23 to 26 ms |
+| The last of 50, and the median of them | 126 to 138 ms, 80 to 85 ms | 51 to 53 ms, 42 to 44 ms |
+| A write begun 20 ms into a burst of 50 | 94 to 102 ms | 29 to 31 ms |
+
+Not measured: a phone's flash, and Windows, where renames that overlap may behave differently.
 
 Two changes in our fork of `idb_sqflite` cut what each transaction costs: the database's
 version is looked at once a transaction, not once for each object store it uses (a
@@ -633,7 +656,7 @@ was not measured, and neither was Windows or Linux.
 | | |
 | --- | --- |
 | A write through the backend (stage with its flushes, commit, promote with its flushes) | 6 to 8 ms for 1 KB with the folders flushed (`F_BARRIERFSYNC` here); 2.4 ms before they were, against 2.0 ms for bytes at the key and then a record, with no journal |
-| A burst of 50 writes of 1 KB begun together | 155 to 166 ms, all of them (group commit; 230 to 253 ms without) |
+| A burst of 50 writes of 1 KB begun together | the last acknowledged at 51 to 53 ms, the median at 42 to 44 (group commit, and the settles grouped: 126 to 138 ms and 80 to 85 with the commits grouped only, 230 to 253 ms for all of them with neither) |
 | A read | 0.16 ms |
 | `head` | 0.09 ms |
 | A delete | 1.4 ms |
@@ -918,3 +941,4 @@ until it did not.
 | E37 | A record a repair made took the snapshot's checksum for a file of the same size, which held a later write that happened to be as long: a good object was judged damaged at its next read, and deleted | `IdbFileMetadataStore._adopted` (the checksum only for the same size and the same time) | a scenario seed after a lost database | "a record a repair makes takes its checksum from the snapshot, for the same write only" |
 | E38 | A sweep found a file of another size than its record's summed bytes, took the file's size as it does for any record, dropped the checksum with it, and the torn bytes were read back as the object | `IdbFileMetadataStore._repair` (the record dropped with a note), `ComposedBackend._settleDamaged` (the file deleted through the journal) | the sweep coming to run at every open | "a sweep takes a file of another size than its summed bytes for damage: the object goes"; "a repair that finds a file of another size than its summed bytes drops the record, with a note, and says so" |
 | E39 | `repaired` returned at once for a sweep that a timed pass (or the open) had asked for and not yet begun, which is its first moments: it reads where the last one stood, and marks the partition. A caller that waited for it then read the records and the totals while the sweep dropped a record between the two reads: a total one record short of its records | `ComposedBackend.repaired` (also waits for the sweep asked for, `_checking`) | a scenario seed (25, in about one run of six), after the sweep began to run at every open | "repaired waits for a sweep a timed pass asked for, though its repair has not begun" |
+| E40 | One settle at a time: a write that arrived while a burst was settling waited for the whole of it (94 to 102 ms against 6.4 alone, a write begun 20 ms into a burst of 50). A cost, not a wrong answer | `ComposedBackend._settleInOrder`, `_settlePending` (the settles that wait in the queue are one entry, sixteen at a time, a key asked for twice once) | the owner's question whether a burst delays the files the application waits for | "a burst's settles run together, at most sixteen at once"; "a key written twice in a burst is settled once, and the others are not held up"; "a settle that fails fails its own writes only, and is done again by the next read"; "a prefix delete in the queue between the settles of a burst leaves what it should" |

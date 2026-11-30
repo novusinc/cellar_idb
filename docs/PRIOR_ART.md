@@ -255,7 +255,8 @@ with its folder's flush: 2.4 ms on a Mac, more on a phone.
    for the others (URL-keyed images).
 2. **Group commit** (ext4, RocksDB). *Done, for record writes and removals, and for reads
    of one record; with the folder flushes shared the same way. A burst of 50 writes: 155
-   to 166 ms where it was 230 to 253.* Writes that arrive together (a screen of thumbnails)
+   to 166 ms where it was 230 to 253; and with the file operations of a burst settled
+   together, the last of the 50 is acknowledged at 51 to 53 ms.* Writes that arrive together (a screen of thumbnails)
    committed in one transaction: one flush for the burst. A write's acknowledgement then
    waits for its group. The notes' clearing is batched this way already.
 3. **Fewer calls to the database** on a phone. *Done in part: 15 calls a write where it

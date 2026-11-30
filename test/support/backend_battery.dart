@@ -79,10 +79,34 @@ class CountingData extends FaultyDataStore {
   /// Run before each promotion, with the staged object's id.
   Future<void> Function(String id)? beforePromote;
 
+  /// How many promotions are under way now, and the most there have been at once.
+  int promotesNow = 0;
+  int promotesMost = 0;
+
+  /// How many promotions each key has had.
+  final Map<String, int> promoteCalls = {};
+
+  /// How long each promotion takes before it happens, so that others can overlap it.
+  Duration promoteTakes = Duration.zero;
+
+  /// Keys whose next promotion fails, as a disk error does (once each).
+  final Set<String> failPromoteOf = {};
+
   @override
   Future<bool> promote(String id, String key) async {
-    await beforePromote?.call(id);
-    return super.promote(id, key);
+    promotesNow++;
+    if (promotesNow > promotesMost) promotesMost = promotesNow;
+    promoteCalls[key] = (promoteCalls[key] ?? 0) + 1;
+    try {
+      await beforePromote?.call(id);
+      if (promoteTakes > Duration.zero) {
+        await Future<void>.delayed(promoteTakes);
+      }
+      if (failPromoteOf.remove(key)) throw WriteError(key);
+      return await super.promote(id, key);
+    } finally {
+      promotesNow--;
+    }
   }
 
   @override
@@ -371,6 +395,147 @@ void runBackendBattery(
         await write;
         expect(await read, anyOf(equals(bytes(10, 1)), equals(bytes(20, 2))));
         expect(await backend.read('k'), bytes(20, 2));
+      },
+    );
+  });
+
+  group('the settles of a burst', () {
+    /// A write of [key] that is at its promotion and held there, so that what is begun
+    /// next waits in the queue behind it: its settle is the entry in hand.
+    Future<(Future<void>, Completer<void>)> holdTheQueue() async {
+      final hold = Completer<void>();
+      data.holdPromote = hold;
+      final first = backend.write('held', bytes(5));
+      while (data.promotesNow == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      return (first, hold);
+    }
+
+    /// Waits until [n] records are committed: every write begun has reached its settle.
+    Future<void> committed(int n) async {
+      while (await metadata.count('files') < n) {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+    }
+
+    test("a burst's settles run together, at most sixteen at once", () async {
+      // Edge case E40: one settle at a time made a write wait for the whole burst.
+      data.promoteTakes = const Duration(milliseconds: 10);
+      final (first, hold) = await holdTheQueue();
+      final others = [
+        for (var i = 0; i < 49; i++)
+          backend.write('k${i.toString().padLeft(2, '0')}', bytes(10, i)),
+      ];
+      await committed(50);
+      hold.complete();
+      await Future.wait([first, ...others]);
+      expect(
+        data.promotesMost,
+        16,
+        reason: '49 were waiting: sixteen at a time',
+      );
+      for (var i = 0; i < 49; i++) {
+        expect(
+          await backend.read('k${i.toString().padLeft(2, '0')}'),
+          bytes(10, i),
+        );
+      }
+      await backend.flush();
+      await expectInSync(data, metadata);
+    });
+
+    test('a write alone is settled at once, one at a time', () async {
+      data.promoteTakes = const Duration(milliseconds: 5);
+      await backend.write('a', bytes(5));
+      await backend.write('b', bytes(5));
+      expect(data.promotesMost, 1);
+    });
+
+    test(
+      'a key written twice in a burst is settled once, and the others are not held up',
+      () async {
+        final (first, hold) = await holdTheQueue();
+        final twice = [
+          backend.write('x', bytes(10, 1)),
+          backend.write('x', bytes(10, 2)),
+          backend.write('y', bytes(10, 3)),
+        ];
+        await committed(3);
+        data.promoteCalls.clear();
+        hold.complete();
+        await Future.wait([first, ...twice]);
+        expect(data.promoteCalls['x'], 1);
+        expect(await backend.read('y'), bytes(10, 3));
+        expect(await backend.read('x'), anyOf([bytes(10, 1), bytes(10, 2)]));
+        expect(
+          await data.listStaged(),
+          isEmpty,
+          reason: 'the other write was discarded',
+        );
+        await backend.flush();
+        await expectInSync(data, metadata);
+      },
+    );
+
+    test(
+      'a settle that fails fails its own writes only, and is done again by the next read',
+      () async {
+        // Edge case E5, for a key in a group.
+        final (first, hold) = await holdTheQueue();
+        data.failPromoteOf.add('k2');
+        final results = [
+          for (var i = 0; i < 5; i++)
+            backend
+                .write('k$i', bytes(10, i))
+                .then<Object?>((_) => null, onError: (Object e) => e),
+        ];
+        await committed(6);
+        hold.complete();
+        await first;
+        final outcomes = await Future.wait(results);
+        expect(
+          [for (final o in outcomes) o == null],
+          [true, true, false, true, true],
+        );
+        expect(outcomes[2], isA<WriteError>());
+        for (var i = 0; i < 5; i++) {
+          expect(await backend.read('k$i'), bytes(10, i), reason: 'k$i');
+        }
+        await backend.flush();
+        await expectInSync(data, metadata);
+      },
+    );
+
+    test(
+      'a prefix delete in the queue between the settles of a burst leaves what it should',
+      () async {
+        final (first, hold) = await holdTheQueue();
+        final before = [
+          for (var i = 0; i < 20; i++) backend.write('p/old$i', bytes(10, i)),
+        ];
+        await committed(21);
+        // Its records go at once; its file operation waits in the queue.
+        final deleted = backend.deletePrefix('p/');
+        await committed(1);
+        // Written after, while the prefix delete still waits in the queue.
+        final after = [
+          for (var i = 0; i < 20; i++)
+            backend.write('p/new$i', bytes(10, 50 + i)),
+        ];
+        await committed(21);
+        hold.complete();
+        await Future.wait([first, ...before, deleted, ...after]);
+        for (var i = 0; i < 20; i++) {
+          expect(await backend.exists('p/old$i'), isFalse, reason: 'old$i');
+          expect(
+            await backend.read('p/new$i'),
+            bytes(10, 50 + i),
+            reason: 'new$i',
+          );
+        }
+        await backend.flush();
+        await expectInSync(data, metadata);
       },
     );
   });
