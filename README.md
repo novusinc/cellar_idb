@@ -71,8 +71,9 @@ go together in the next transaction (group commit), so a burst of writes shares 
 of a commit; one alone waits for nothing.
 
 Measured on SQLite and files (macOS, the folders flushed with Apple's barrier): a write of
-1 KB 6 to 8 ms, and a burst of 50 of them 155 to 166 ms (230 to 253 ms without group
-commit); 15 calls to SQLite a write, 9.3 in a burst; a read 0.1 to 0.2 ms; an open with
+1 KB 6 to 8 ms, and a burst of 50 of them begun together all acknowledged by 51 to 53 ms
+(230 to 253 ms without group commit, and without the settles of a burst grouped); a write
+begun 20 ms into such a burst 29 to 31 ms; 15 calls to SQLite a write, 9.3 in a burst; a read 0.1 to 0.2 ms; an open with
 nothing owed 2.5 ms; a repair of 100,000 files 28 s in the background, during which a lookup
 waits 13 ms.
 

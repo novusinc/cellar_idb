@@ -394,6 +394,86 @@ class ComposedBackend
     return result;
   }
 
+  /// Key settles waiting for their turn in the queue, and the callers waiting on each.
+  final List<(String, Completer<_Settled>)> _pendingSettles = [];
+
+  /// Whether a queue entry that runs [_pendingSettles] is waiting.
+  bool _settleQueued = false;
+
+  /// How many keys one entry settles at once.
+  static const int _settlesAtOnce = 16;
+
+  /// Settles [key] in the queue's order, with the other keys that ask before its turn
+  /// comes: the queue runs them as one entry, [_settlesAtOnce] at a time, instead of one
+  /// entry each.
+  ///
+  /// Edge case E40 (docs/DESIGN.md, section 12): settled one at a time, a write that
+  /// arrived while a burst was settling waited for the whole of it. Measured on a Mac
+  /// (SQLite, files, `tool/bench_burst_latency.dart`, three alternating runs): a write
+  /// begun 20 ms into a burst of 50 took 94 to 102 ms, against 6.4 ms alone, and the last
+  /// of 50 writes begun together was acknowledged at 126 to 138 ms. Grouped: 29 to
+  /// 31 ms, and 51 to 53; a write alone is the same (6.2 to 6.8 ms). Not a bug but a
+  /// cost; found by the owner's question whether a burst delays the files the
+  /// application waits for. Guarded by "a burst's settles run together, at most sixteen
+  /// at once".
+  ///
+  /// Why it is safe: a settle makes a key's file what its record is *now* (edge case
+  /// E9), so one that runs a little earlier than its place in the queue, together with
+  /// others, is no different. Distinct keys do not touch one another's files, a key asked
+  /// for twice is settled once, and everything else in the queue (a prefix, a check for a
+  /// lost or damaged file) is still an entry of its own that waits for the group to end.
+  Future<_Settled> _settleInOrder(String key) {
+    final done = Completer<_Settled>();
+    _pendingSettles.add((key, done));
+    if (!_settleQueued) {
+      _settleQueued = true;
+      unawaited(_inOrder(_settlePending));
+    }
+    return done.future;
+  }
+
+  /// The queue entry of [_settleInOrder]: settles every key waiting, distinct keys
+  /// together and a key asked for twice once, each caller told its own outcome (one
+  /// key that fails fails its callers only, and its note stays owed: edge case E5).
+  Future<void> _settlePending() async {
+    // A key that asks from here on is settled by the next entry, so the queue's order
+    // among the entries that are not settles is as it was.
+    _settleQueued = false;
+    final callers = <String, List<Completer<_Settled>>>{};
+    for (final (key, done) in _pendingSettles) {
+      callers.putIfAbsent(key, () => []).add(done);
+    }
+    _pendingSettles.clear();
+    final keys = callers.keys.toList();
+    var next = 0;
+    // A few workers that each take the next key: a slow settle holds up one worker, not
+    // a whole row of them.
+    Future<void> worker() async {
+      while (next < keys.length) {
+        final key = keys[next++];
+        try {
+          final settled = await _settle(key);
+          for (final done in callers[key]!) {
+            done.complete(settled);
+          }
+        } catch (error, stackTrace) {
+          for (final done in callers[key]!) {
+            done.completeError(error, stackTrace);
+          }
+        }
+      }
+    }
+
+    await Future.wait([
+      for (
+        var i = 0;
+        i < (keys.length < _settlesAtOnce ? keys.length : _settlesAtOnce);
+        i++
+      )
+        worker(),
+    ]);
+  }
+
   /// Makes the file at [key] what its record says, as the record is now: the staged
   /// bytes it names are renamed over the key, or, with no record, the file is deleted.
   /// Returns the staged object the record names, if any, and whether this call put it
@@ -463,7 +543,7 @@ class ComposedBackend
     try {
       final _Settled settled;
       if (key != null) {
-        settled = await _inOrder(() => _settle(key));
+        settled = await _settleInOrder(key);
         // Whatever failed for this key before is done now too.
         _unsettled.remove(key)?.forEach(_clearLater);
       } else {
