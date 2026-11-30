@@ -780,7 +780,10 @@ Future<void> verifySession(Tab tab, DataStore files, Model model) async {
   expect(
     await store.totalBytes(partition: 'files'),
     records.values.fold<int>(0, (a, b) => a + b),
-    reason: 'the total is that of the records',
+    reason:
+        'the total is that of the records '
+        '(${records.length} records, the count says ${await store.count('files')}; '
+        'repair ${await store.repairState('files')})',
   );
   final onDisk = {
     for (final entry in await files.list('')) entry.key: entry.size,
