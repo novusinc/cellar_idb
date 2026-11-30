@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:cellar/cellar.dart' show EvictionOrder;
 import 'package:cellar/cellar_lowlevel.dart' show ObjectInfo;
+import 'package:cellar_idb/cellar_idb.dart' show IdbFileMetadataStore;
 import 'package:cellar_idb/cellar_idb_sqlite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
@@ -111,9 +112,16 @@ void main() {
           expect((await opened.store.owedOperations('files')).single.id, note);
           await opened.store.clearOperations([note]);
           expect(await opened.store.removeLogged('files', 'new'), isNotNull);
-          // Version 1 kept where its repairs stood under another name, which the
-          // upgrade drops: each partition is pending, and checked once.
-          expect((await opened.store.repairState('files')).done, isFalse);
+          final schema = (expected['schema'] as int?) ?? 1;
+          if (schema < IdbFileMetadataStore.schemaVersion) {
+            // Version 1 kept where its repairs stood under another name, which the
+            // upgrade drops: each partition is pending, and checked once.
+            expect((await opened.store.repairState('files')).done, isFalse);
+          } else {
+            // A database of this layout in use: its partitions were checked against
+            // their files, and the open leaves it so.
+            expect((await opened.store.repairState('files')).done, isTrue);
+          }
           expect(await opened.store.check(), isEmpty);
         },
       );

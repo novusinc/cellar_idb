@@ -14,7 +14,7 @@ import 'package:sqflite_common/sqlite_api.dart' show DatabaseFactory;
 /// opened. **Change it whenever the pin in `pubspec.yaml` moves** (a test fails if the
 /// two disagree); the layout's version is taken from [IdbFileMetadataStore].
 const String metadataFormat =
-    'cellar_idb 0.1; idb_sqflite a4f7421; '
+    'cellar_idb 0.1; idb_sqflite 47a9657; '
     'schema ${IdbFileMetadataStore.schemaVersion}';
 
 /// Something that happened while the database was opened, which the application may

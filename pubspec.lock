@@ -44,16 +44,20 @@ packages:
   cellar:
     dependency: "direct main"
     description:
-      path: "../cellar-w"
-      relative: true
-    source: path
+      path: "."
+      ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      resolved-ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      url: "https://github.com/novusinc/cellar"
+    source: git
     version: "0.0.0"
   cellar_test:
     dependency: "direct dev"
     description:
-      path: "../cellar-w/cellar_test"
-      relative: true
-    source: path
+      path: cellar_test
+      ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      resolved-ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      url: "https://github.com/novusinc/cellar"
+    source: git
     version: "0.0.0"
   cli_config:
     dependency: transitive
@@ -179,8 +183,8 @@ packages:
     dependency: "direct main"
     description:
       path: idb_sqflite
-      ref: a4f7421b05e94f89baffce7c31959fc061aab4ce
-      resolved-ref: a4f7421b05e94f89baffce7c31959fc061aab4ce
+      ref: "47a96577c63ba14e022f5dd2d6150a61e50ee0dc"
+      resolved-ref: "47a96577c63ba14e022f5dd2d6150a61e50ee0dc"
       url: "https://github.com/novusinc/idb_sqflite"
     source: git
     version: "1.5.3"

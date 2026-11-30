@@ -93,6 +93,9 @@ Future<void> main(List<String> args) async {
   }
   File('${out.path}/expected.json').writeAsStringSync(
     const JsonEncoder.withIndent(' ').convert({
+      // The layout of the records this fixture was written with: the test expects a
+      // database of an earlier layout to be upgraded (a fixture with none is 1).
+      'schema': IdbFileMetadataStore.schemaVersion,
       'records': records,
       'orders': orders,
       'totals': {
