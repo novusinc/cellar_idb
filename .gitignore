@@ -3,3 +3,7 @@ build/
 pubspec_overrides.yaml
 test-results/
 *.db
+# The fixture databases the tests open (tool/make_fixture.dart writes them): one for each
+# pinned idb_sqflite, and the one the released package wrote. Ignored by `*.db` they were
+# never committed, so a fresh clone failed test/fixtures_test.dart.
+!test/fixtures/**/meta.db
