@@ -60,9 +60,20 @@ makes its record at once. While it is pending the database notes every key the c
 changes, and the repair leaves those alone, so a listing older than a change is never
 trusted and no clock decides anything ([docs/DESIGN.md](docs/DESIGN.md), section 6).
 
-Measured on SQLite and files (macOS): a write 2.4 ms, against 2.0 ms without the journal; a
-read 0.16 ms; an open with nothing owed 2.5 ms; a repair of 100,000 files 28 s in the
-background, during which a lookup waits 13 ms.
+**A checksum in each record.** A write sums its bytes (CRC-32) as they are staged, and a
+whole read is checked against the sum, at an object's first whole read of a session (or at
+every one, with `checkEveryRead`): bytes torn by a power cut, or changed from outside to
+other bytes of the same size, throw `CorruptedFileError`, and the object goes.
+
+**Writes in groups.** Record writes and removals that arrive while one is being committed
+go together in the next transaction (group commit), so a burst of writes shares the cost
+of a commit; one alone waits for nothing.
+
+Measured on SQLite and files (macOS, the folders flushed with Apple's barrier): a write of
+1 KB 6 to 8 ms, and a burst of 50 of them 155 to 166 ms (230 to 253 ms without group
+commit); 15 calls to SQLite a write, 9.3 in a burst; a read 0.1 to 0.2 ms; an open with
+nothing owed 2.5 ms; a repair of 100,000 files 28 s in the background, during which a lookup
+waits 13 ms.
 
 ## Why the protections
 

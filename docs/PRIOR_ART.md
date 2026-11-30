@@ -1,6 +1,6 @@
 # Keeping metadata and files in sync: how others do it
 
-Created 2026-11-29 · Updated 2026-11-29 (our journal compared with ext4's, DiskLruCache's and BlueStore's; points 3 to 5 done)
+Created 2026-11-29 · Updated 2026-11-29 (our journal compared with ext4's, DiskLruCache's and BlueStore's; points 3 to 5 done; three of the takeaways done)
 
 `cellar_idb` keeps an object's bytes in a file and its record in a database, and has to
 keep the two in sync with no transaction that covers both. This is an old problem. This
@@ -244,17 +244,23 @@ Here a write is a staging with its flushes, one SQLite transaction (21 calls thr
 `idb_sqflite`, each a platform-channel round trip with `sqflite` on a phone), and a rename
 with its folder's flush: 2.4 ms on a Mac, more on a phone.
 
-**What we could take from them**, none of it done, each to measure first:
+**What we could take from them**, each measured; the first three are done (2026-11-29,
+`DESIGN.md` section 3):
 
-1. **A checksum in the record** (BlueStore). Computed while the bytes are staged (they pass
+1. **A checksum in the record** (BlueStore). *Done: a CRC-32, checked at the first whole
+   read of an object a session (`checkEveryRead` for every one).* Computed while the bytes are staged (they pass
    through anyway), and checked when an object is read whole, it would find a torn file
    after a power cut and a file changed from outside at the same size, the two things the
    repair cannot see. Content-keyed files already have their digest in the key; this is
    for the others (URL-keyed images).
-2. **Group commit** (ext4, RocksDB). Writes that arrive together (a screen of thumbnails)
+2. **Group commit** (ext4, RocksDB). *Done, for record writes and removals, and for reads
+   of one record; with the folder flushes shared the same way. A burst of 50 writes: 155
+   to 166 ms where it was 230 to 253.* Writes that arrive together (a screen of thumbnails)
    committed in one transaction: one flush for the burst. A write's acknowledgement then
    waits for its group. The notes' clearing is batched this way already.
-3. **Fewer calls to the database** on a phone. Most of a write's 21 calls are
+3. **Fewer calls to the database** on a phone. *Done in part: 15 calls a write where it
+   was 21, and 9.3 in a burst, by two changes to our `idb_sqflite` fork (the version looked
+   at once a transaction, a record's index rows in one batch).* Most of a write's 21 calls are
    `idb_sqflite`'s translation of one IndexedDB transaction into SQL. `sqflite_common_ffi`
    on iOS and Android (no platform channel) is the first thing to measure.
 4. **Small objects in the database** (BlueStore's deferred writes; SQLite below 100 KB):

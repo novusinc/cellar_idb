@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-29 (the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed; three races the scenarios found)
+Created 2026-11-29 · Updated 2026-11-29 (a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -45,7 +45,7 @@ through `idb_sqflite` elsewhere, sembast in memory in tests). Layout version 2.
 
 | Store | Key | Holds |
 | --- | --- | --- |
-| `records` | `[partition, key]` | `size`, `contentType`, `lastModified`, `lastAccessed`, `accessCount`, `lastUsed` (the later of written and read), `staged` (the staged object its bytes are promoted from), `metadata` (the caller's). Times are whole microseconds |
+| `records` | `[partition, key]` | `size`, `contentType`, `lastModified`, `lastAccessed`, `accessCount`, `lastUsed` (the later of written and read), `staged` (the staged object its bytes are promoted from), `checksum` (the CRC-32 of its bytes, when they passed through to be summed), `metadata` (the caller's). Times are whole microseconds |
 | `totals` | `partition` | `bytes`, `count`. Changed in the transaction of the record, so "how many bytes" is one row read and never a count or a sum |
 | `operations` | auto-increment | the journal: `{partition, key}` or `{partition, prefix}`, and when. Nearly always empty |
 | `repairs` | `partition` | whether the partition's records have been checked against its files in this database; for a repair that is not done, its generation, the last key it dealt with, whether it is a routine sweep, the prefixes the cache changed meanwhile, and its counts; when the last one finished |
@@ -176,23 +176,86 @@ repair repair the outside world's damage without undoing the cache's own work.
 
 | Operation | Staged | The transaction | Settled by |
 | --- | --- | --- | --- |
-| `write`, `writeStream` | the bytes | record (naming them) + total + note | rename over the key |
-| `importFile` | the file: by rename when `move` and the same volume, else a copy | the same | rename over the key. If the commit fails and the file was moved in, it is **given back** (`returnStaged`): it may be the only copy |
-| `copy` | a copy of the source's bytes | the same, with the source's content type and metadata, and none of its use (the source is found by a lookup, so one whose record is not back yet is copied) | rename over the key |
+| `write`, `writeStream` | the bytes, summed as they pass (CRC-32) | record (naming them, with their checksum) + total + note | rename over the key |
+| `importFile` | the file: by rename when `move` and the same volume, else a copy. **Not summed**: the bytes do not pass through here | the same, with no checksum | rename over the key. If the commit fails and the file was moved in, it is **given back** (`returnStaged`): it may be the only copy |
+| `copy` | a copy of the source's bytes, summed as they pass; the source, read whole, is checked, and a damaged one is not copied | the same, with the source's content type and metadata, and none of its use (the source is found by a lookup, so one whose record is not back yet is copied) | rename over the key |
 | `delete` | nothing | remove the record + total + note. **The note is written even with no record**: a file may be at the key with none (put there from outside, or one whose record a repair has not brought back yet), and after a delete nothing is at the key | delete the file |
 | `deletePrefix` | nothing | remove the records under the prefix + total + one note, written even with none, as for `delete` | delete the files under the prefix that have no record (the records are read again after the files are listed, so a write that landed meanwhile keeps its file) |
 | `updateMetadata`, `patchMetadata` | nothing | the record only (while a repair is pending, a lookup first, which brings back a record that is not back yet) | nothing: no bytes change, no note |
-| `read`, `readStream`, `readRange`, `materialize` | nothing | none (a use is noted afterwards, throttled, never failing the read) | nothing |
+| `read`, `readStream`, `readRange`, `materialize` | nothing | none (a use is noted afterwards, throttled, never failing the read). `read` and `readStream` read the object whole and **check it against its checksum**, once an object a session (below) | nothing |
 
 A key is validated before anything is staged, so a refused key leaves nothing behind. A
 commit that fails discards the staged bytes: no record names them.
+
+### Writes and reads in groups
+
+A commit is one transaction, and its cost is mostly fixed: the begin and the commit (a
+flush of the disk), the partition's total, the repair row. So **the record writes and
+removals that arrive while one is being committed wait for it, and then go together in
+one transaction** (group commit, as ext4's journal and RocksDB do). One that arrives with
+nothing in hand is committed at once, so a write alone waits for nothing. Inside the
+group, each write reads the record it replaces after the writes before it, so two writes
+of one key come out as one after the other; each total is written once. If the shared
+transaction fails, each write is committed again alone, so only one that fails alone
+fails. Reads of one record that arrive together share a transaction the same way.
+(`Grouped`, in `lib/src/grouped.dart`, does both.)
+
+Two changes in our fork of `idb_sqflite` cut what each transaction costs: the database's
+version is looked at once a transaction, not once for each object store it uses (a
+write uses four), and a record's index rows go in one batch, not one batch an index.
+
+What a write costs, measured over SQLite on a Mac (`tool/bench_write_path.dart`, three
+runs of each, the old and the new taking turns):
+
+| | Before | After |
+| --- | --- | --- |
+| Calls to SQLite, a write alone | 21 | 15 |
+| Calls to SQLite, a write in a burst of 50 | 21 | 9.3 |
+| A burst of 50 writes of 1 KB begun together, all of it (p50) | 230 to 253 ms | 155 to 166 ms |
+| Each write of that burst (p50) | 168 to 197 ms | 93 to 97 ms |
+| A write of 1 KB, or 100 KB, alone (p50) | 6 to 8 ms | the same |
+| A write of 1 MB, alone (p50) | 6.3 to 8.3 ms | 7.5 to 9.0 ms: the checksum, about 1.1 ms a MB |
+
+### The checksum
+
+A write sums its bytes (CRC-32, the one zip and gzip use; `Checksum`, pure Dart, about
+900 MB/s here and 1.2 GB/s compiled to JavaScript) as they are staged, and the record
+keeps the sum. **A whole read is checked against it**: `read`, `readStream`, and the
+source of a `copy`. Bytes that are not the record's are what nothing else finds: a file
+torn by a power cut, or changed from outside to other bytes, even of the same size (a
+repair compares sizes only). The read throws `CorruptedFileError`, the file and the
+record go (the file first: a crash between leaves a record with no file, which the next
+read drops, never damaged bytes a repair would take for an object), and `onLost` is told.
+A stream read finds it at its end, after the bytes.
+
+- **Once an object a session.** Damage happens while nothing is looking (a power cut shows
+  only after a restart), so an object is checked at its first whole read since the backend
+  opened, and the bytes this backend wrote count as checked. Later reads cost what they did
+  before. A change from outside after that first read is found at the next session.
+  `checkEveryRead` checks every whole read instead (about 0.9 ms a MB).
+- **Without reading the record.** The backend keeps the checksum of the keys it wrote or
+  looked up lately (4,096), so the check reads nothing more; for any other key it reads the
+  record, with the other reads of that moment.
+- **Never on a hint alone.** What the backend knows may be stale, so a read that disagrees
+  is looked at again, in turn with the backend's file operations, before anything goes: the
+  record read afresh, a rename on its way left alone, the file summed again (edge case E36).
+- **Not checked:** `readRange` and `materialize` (a part, or a path handed over), and an
+  import, whose bytes do not pass through to be summed. A record a repair makes takes the
+  checksum from the snapshot only for the same write, the same size and time (edge case
+  E37); otherwise it has none, and its reads are not checked.
+- **What it costs:** a write sums 1 MB in about 1.1 ms, a slice of 256 KB at a time so that
+  no frame waits for it; a check is the same, once an object a session.
 
 ### Durability
 
 - Staged bytes are flushed (`fsync`) before the commit, and so is the staged folder, so a
   committed record never names bytes, or a name, that are only in a write cache.
 - **A promotion flushes the folder it renames into**, and a folder made for a key is flushed
-  in its parent (the fork's `FileSystemOs.syncFolder` and `createFolder`, PR #35). `dart:io`
+  in its parent (the fork's `FileSystemOs.syncFolder` and `createFolder`, PR #35). The
+  flushes run on a helper isolate, not the caller's (a blocking call, a frame's time on the
+  UI isolate), and the writes that ask for one folder at the same moment share a flush;
+  one that asks while a flush of the folder is under way waits for the next, which begins
+  after it asked (the fork's `FolderFlusher`, PR #37). `dart:io`
   cannot flush a folder (`File.open` refuses one), so the folder is opened read only and
   synced through `dart:ffi`: an `fsync` on Linux and Android, and `F_BARRIERFSYNC` on macOS
   and iOS, where an `fsync` lets the drive write later data before earlier data. Windows
@@ -554,7 +617,8 @@ was not measured, and neither was Windows or Linux.
 
 | | |
 | --- | --- |
-| A write through the backend (stage, commit, promote) | 2.4 ms, against 2.0 ms for bytes at the key and then a record, with no journal |
+| A write through the backend (stage with its flushes, commit, promote with its flushes) | 6 to 8 ms for 1 KB with the folders flushed (`F_BARRIERFSYNC` here); 2.4 ms before they were, against 2.0 ms for bytes at the key and then a record, with no journal |
+| A burst of 50 writes of 1 KB begun together | 155 to 166 ms, all of them (group commit; 230 to 253 ms without) |
 | A read | 0.16 ms |
 | `head` | 0.09 ms |
 | A delete | 1.4 ms |
@@ -578,7 +642,8 @@ commit is where the disk is flushed. Counted with sqflite's logger:
 
 | Operation | Calls |
 | --- | --- |
-| A write through the backend (the commit, the settle's read of the record, its share of the batched clear) | 21 |
+| A write through the backend (the commit, the settle's read of the record, its share of the batched clear) | 15 (21 before our `idb_sqflite` fork looked at the version once a transaction and put a record's index rows in one batch) |
+| A write in a burst of 50, which share their commits | 9.3 |
 | A lookup (`head`) | 4 |
 | A read | none; the use it notes is one small transaction, at most once a minute for an object |
 | A delete | 26 |
@@ -586,8 +651,10 @@ commit is where the disk is flushed. Counted with sqflite's logger:
 | A repair, for each record already in sync | 0.014 |
 
 Most of a write's calls are `idb_sqflite`'s translation of one IndexedDB transaction into
-SQL (a look at each object store, the index rows in a batch). They are cheap here; on a
-phone they are the figure to measure first.
+SQL: the begin and the commit, a look at the database's version, a read and a write of
+the record, its index rows, the total and the note; and the settle's read of the record,
+which must be fresh (edge case E9). They are cheap here; on a phone they are the figure
+to measure first.
 
 ## 10. Limits, and what is not done
 
@@ -609,6 +676,13 @@ phone they are the figure to measure first.
   make it 5.2 MB; it changes every key, and is the owner's decision.
 - **Two backends over one store** (two tabs) need the caller to serialize operations on one
   key. The app this was built for does, with Web Locks.
+- **The checksum does not see everything** (section 3): `readRange` and `materialize` are
+  not checked, nor an import, nor a record a repair made without the snapshot of the same
+  write; a change from outside after an object's first whole read of a session is found at
+  the next. Which of the application's reads are whole matters: an image shown from a path
+  (`materialize`) is not checked.
+- **The `idb_sqflite` changes are in a fork pull request** (novusinc/idb_sqflite#3); until
+  it merges, this package's pin is the one before it, and a write makes 21 calls, not 15.
 - **Another tab knows a staging under way only by its age.** One that takes longer than
   the grace (a minute, or `staleAfter`) can be taken for a leftover, and its write fails
   (edge case E35) rather than being acknowledged. Whether each platform's file locks
@@ -763,8 +837,10 @@ Each change is a pull request to the fork: the conformance battery as a package 
 own, `cellar_test`, so that a backend outside cellar can run it; `FileMetadataStore.repair`
 taking the partition (#32); the two-step write on `DataStore` (`stage`, `promote`,
 `discardStaged`, `listStaged`, `stageFile`, `returnStaged`, #33); the Windows rename in
-one step (#34); folders flushed (#35); and `DataStore.listInOrder` (#36). The one-step
-`write` is unchanged, and nothing in cellar's core depends on this package.
+one step (#34); folders flushed (#35), off the calling isolate and shared (#37); and
+`DataStore.listInOrder` (#36). The one-step `write` is unchanged, and nothing in cellar's
+core depends on this package. In our fork of `idb_sqflite`: ranges of a composite key as
+one index seek (#1, #2), and fewer statements a write (#3).
 
 ## 12. Edge cases: code that is there because something went wrong
 
@@ -816,3 +892,5 @@ until it did not.
 | E33 | A staging's bytes are on the disk before its id is known; a look for leftovers took one that looked old (a stalled stream, a clock ahead of the disk's) and discarded it, and the write was acknowledged with the previous bytes, or none, at the key | `ComposedBackend._staging`, read in `recover` | a scenario seed | "a staging under way is not taken for a leftover, however old it looks" |
 | E34 | A look for a lost file looked at the key, then at the staged place: another tab's rename between the two made both empty, and the record of a write in place was dropped | `_dropIfLost` (the staged place first, in the order a rename moves bytes) | a scenario seed with two tabs | "a look for a lost file that races another tab's rename keeps the record" |
 | E35 | Another process took a staging for a leftover between its commit and its rename: the write was acknowledged with the previous bytes, or none, at the key | `ComposedBackend._failIfLost` (compares the key's size; the write fails with `StagedBytesLost`, and the record and the file at the key go) | a scenario seed | "a write whose staged bytes another process removed fails, and leaves nothing at the key"; "a write whose bytes another settle put in place first succeeds" |
+| E36 | A whole read disagreed with the checksum this backend knew, and the object was judged damaged on that alone: what it knew was stale (another tab wrote the key since), or another tab's record was committed and its rename not done yet (the previous bytes at the key under the new record), and a good object, or a write in flight, was deleted | `ComposedBackend._dropIfDamaged` (the record read again, a rename on its way left alone, the file summed again) | writing the checksum against the cases of E34 | "a read that disagrees with a checksum another tab has replaced is not taken for damage"; "a read while another tab's rename is on its way is not taken for damage" |
+| E37 | A record a repair made took the snapshot's checksum for a file of the same size, which held a later write that happened to be as long: a good object was judged damaged at its next read, and deleted | `IdbFileMetadataStore._adopted` (the checksum only for the same size and the same time) | a scenario seed after a lost database | "a record a repair makes takes its checksum from the snapshot, for the same write only" |
