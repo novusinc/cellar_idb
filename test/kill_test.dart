@@ -24,6 +24,12 @@ void main() {
   );
   tearDown(() => dir.delete(recursive: true));
 
+  /// A condition on the child's lines: [n] operations have been acknowledged.
+  bool Function(String line) acknowledged(int n) {
+    var seen = 0;
+    return (line) => line.startsWith('a ') && ++seen >= n;
+  }
+
   /// Starts the child and waits for the line [until] says, then kills it dead.
   Future<List<String>> runAndKill(
     String mode,
@@ -156,8 +162,11 @@ void main() {
       for (var life = 1; life <= 6; life++) {
         final lines = await runAndKill(
           '$life',
-          (l) => l == 'ready',
-          after: Duration(milliseconds: 150 + life * 130),
+          // Not before it has acknowledged some work (a slow machine starts slowly: on
+          // a hosted runner the first life was killed before it had done any), and then
+          // at a different moment each life.
+          acknowledged(20),
+          after: Duration(milliseconds: 100 + life * 80),
           script: 'test/support/kill_ops_child.dart',
         );
         final opened = await reopen();
