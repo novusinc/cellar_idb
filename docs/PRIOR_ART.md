@@ -1,6 +1,6 @@
 # Keeping metadata and files in sync: how others do it
 
-Created 2026-11-29 · Updated 2026-11-29
+Created 2026-11-29 · Updated 2026-11-29 (our journal compared with ext4's, DiskLruCache's and BlueStore's; points 3 to 5 done)
 
 `cellar_idb` keeps an object's bytes in a file and its record in a database, and has to
 keep the two in sync with no transaction that covers both. This is an old problem. This
@@ -171,51 +171,97 @@ tested".
    crash windows are each a test, and real kills are tested.
 2. **The hardest part is ours alone.** The bugs fixed in the rebuild (now the repair) all
    come from repairing a large partition **exactly, in the background, while it is written,
-   and across tabs**: the change notes, the lease, the generations, adoption on lookup.
+   and across tabs**: the change notes, one runner at a time, the generations, adoption on lookup.
    Chromium settles for a stale index; Firefox re-derives an entry from its file;
    `DiskLruCache` deletes. None of them repairs a database whose files cannot describe
    themselves while it is in use.
-3. **A durability gap, after a power cut (not a kill).** The bytes are fsynced, but not the
-   folder after a file is created or renamed, which is what the study above found missing
-   in six of eleven applications. So after a power cut the last writes may be gone. The
-   database is still consistent with what is left (edge case E1, and reads drop records
-   whose files are gone), but those writes are lost. What was found about closing it:
-   - **`dart:io` cannot.** Its `File.open` refuses a folder before calling the system
-     (`runtime/bin/file_macos.cc` and `file_linux.cc`: "Only accept regular files,
+3. **A durability gap after a power cut, now closed on Android, iOS, macOS and Linux.** The
+   bytes were fsynced, but not the folder after a file was created or renamed, which is
+   what the study above found missing in six of eleven applications.
+   - **`dart:io` cannot flush a folder.** Its `File.open` refuses one before calling the
+     system (`runtime/bin/file_macos.cc` and `file_linux.cc`: "Only accept regular files,
      character devices, and pipes", `EISDIR`), and confirmed by running it.
-   - **`dart:ffi` can,** on Android, Linux, macOS and iOS: `open` the folder read only,
-     `fsync` it, `close` it (`tool/bench_folder_sync.dart`). Measured on macOS, per write
-     (a staged file and its folder, then the key's folder): 0.27 ms against 0.24 ms now.
+   - **`dart:ffi` can:** `open` the folder read only, flush it, `close` it. The fork does
+     this now (PR #35): the staged folder after a staging, the key's folder after a
+     promotion, a new folder in its parent. Measured on macOS, per write: 0.24 ms without,
+     0.27 ms with an `fsync` of both folders (`tool/bench_folder_sync.dart`).
    - **On Apple platforms `fsync` is not enough.** Apple's `fsync(2)` page: the drive "may
      also re-order the data so that later writes may be present, while earlier writes are
      not. This is not a theoretical edge case." `F_FULLFSYNC` (51) flushes the drive (10.8
-     ms a write here, folders only); `F_BARRIERFSYNC` (85, "fsync + issue barrier to
-     drive", from the SDK's `fcntl.h`) keeps the order (1.36 ms). The order is what this
-     design needs (bytes before the record that names them), and it needs the database's
-     commit to keep it too, which depends on SQLite's own setting on the device.
+     ms a write here); `F_BARRIERFSYNC` (85, "fsync + issue barrier to drive", from the
+     SDK's `fcntl.h`) keeps the order (1.36 ms), and is what the fork uses there. The order
+     is what this design needs (bytes before the record that names them); the database's
+     commit keeps its own, by SQLite's setting on the device.
    - **On Windows,** `dart:io`'s rename already asks for it: `MoveFileExW` with
-     `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` (`runtime/bin/file_win.cc`). But
-     cellar's `renameOver` on Windows deletes the destination first and then renames, which
-     is neither atomic nor that call's replace; see below.
+     `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` (`runtime/bin/file_win.cc`).
    - **In a browser,** OPFS has no flush; the browser decides.
-5. **The rename is atomic on Android, iOS, macOS and Linux, not on Windows, and not
-   promised in a browser.** A promotion is `File.rename`, POSIX `rename(2)` within one
-   volume (the staged folder is inside the data store), which replaces the destination
-   atomically. On Windows cellar's `renameOver` moves the old file away (to delete it even
-   while it is open) and then renames, so for a moment there is no file at the key: the
-   journal finishes the rename after a crash, and a read through the same backend waits
-   for it (E4), but another process could see the gap. Trying `dart:io`'s atomic replace
-   first, and falling back only when the old file is held open, would fix it. In a browser,
-   `move()` was shipped before it was specified, whether it may overwrite has changed
-   ([Mozilla bug 1799237](https://bugzilla.mozilla.org/show_bug.cgi?id=1799237)), and it
-   may be a copy and a delete underneath ([proposal](https://github.com/a-sully/fs/blob/e82fb4eea28b9964a0e16b3671d779527a7b9bcc/MovingNonOpfsFiles.md));
+4. **The rename is now atomic on Windows too, and still not promised in a browser.** A
+   promotion is `File.rename`, POSIX `rename(2)` within one volume (the staged folder is
+   inside the data store), which replaces the destination atomically. cellar's
+   `renameOver` on Windows, in upstream's first commit, moved the old file away (so that
+   it could go while open) and then renamed, leaving a moment with no file at the key; the
+   fork's PR #34 tries `dart:io`'s atomic replace first and falls back only when it is
+   refused (the old file held open, which Windows forbids replacing). In a browser,
+   `move()` exists, but it was shipped before it was specified, whether it may overwrite
+   has changed ([Mozilla bug 1799237](https://bugzilla.mozilla.org/show_bug.cgi?id=1799237)),
+   and it may be a copy and a delete underneath
+   ([proposal](https://github.com/a-sully/fs/blob/e82fb4eea28b9964a0e16b3671d779527a7b9bcc/MovingNonOpfsFiles.md));
    the journal is what keeps it right after a crash.
-4. **Memory.** A repair lists a partition's files whole and sorted: measured, the process
-   grew by about 62 MB while a listing of 50,000 files was held (`tool/bench_listing_memory.dart`,
-   macOS), for the whole repair. A listing that walks one folder at a time holds only that
-   folder's names, but the application's keys put one folder per file id under one user's
-   folder, so that folder holds every name: the key layout would need a level of shards
-   (`user/<uid>/<two hex digits>/<fileId>/…`) for a walk to stay small.
+5. **Memory, now one folder at a time.** A repair listed a partition's files whole and
+   sorted: the process grew by about 61 MB while a listing of 50,000 files was held
+   (`tool/bench_listing_memory.dart`, macOS), for the whole repair. The fork's
+   `listInOrder` (PR #36) walks one folder at a time, in key order: 14 MB with the
+   application's keys as they are, since one user's folder holds a folder per file id, and
+   5.2 MB with a level of shards (`user/<uid>/<two hex digits>/<fileId>/…`), whose largest
+   folder holds 256 names.
+
+## Our journal next to theirs
+
+Three of the systems above keep a journal of their own. Compared on what matters here:
+
+| | ext4 (jbd2, ordered mode) | DiskLruCache | Ceph BlueStore | cellar_idb |
+| --- | --- | --- | --- | --- |
+| What is journaled | metadata blocks, as redo records in a circular log | one text line per event (`DIRTY`, `CLEAN`, `REMOVE`, `READ`) | metadata, in RocksDB's write-ahead log; small writes' data too ("deferred") | a record and a note, in one database transaction |
+| Data | written before the metadata commit | a temp file renamed on commit | written to free space, never over live data, before the commit | staged and flushed, then renamed over the key after the commit |
+| Flushes | grouped: one commit for every operation of the last few seconds (`commit=5`) | none | grouped by RocksDB | one database commit per write, plus the file's and its folders' |
+| A torn journal or data | journal checksums (`journal_csum_v3`) detect a torn commit at replay | the journal is not checksummed; one that does not parse deletes the cache | a checksum on every block of data, checked on every read | SQLite's journal for the database; the bytes have none |
+| An interrupted overwrite | replayed or discarded whole | **both** old and new values deleted | the old data is untouched until the commit | finished at the next open, or the old value kept |
+| The metadata lost | `fsck` rebuilds from the disk's structures | the cache is deleted | not recoverable on the device (the database is the truth; Ceph copies the data back from other replicas) | an exact repair from the files and a snapshot |
+
+**More robust?** Each is robust in a way this package cannot copy whole. ext4 and BlueStore
+own the block device and checksum what they write, so they notice a torn or rotted block,
+which this package does not: nothing here reads the bytes (a file changed to other bytes
+of the same size is not found, `DESIGN.md` section 5). DiskLruCache is the least robust and
+can be, because it is a cache: it loses the old value of an interrupted overwrite, has no
+durability across a power cut, and deletes everything on doubt. This package keeps the old
+value or finishes the new one, is durable across a power cut where the platform lets it
+flush, and repairs a lost database exactly, which none of the three attempts.
+
+**Faster?** All three spend less per write in a burst. ext4 and RocksDB **group commits**, so a burst
+of a hundred writes is one flush, not a hundred; DiskLruCache does not flush at all; and
+BlueStore puts small writes' data in its log with the metadata, one commit and no file.
+Here a write is a staging with its flushes, one SQLite transaction (21 calls through
+`idb_sqflite`, each a platform-channel round trip with `sqflite` on a phone), and a rename
+with its folder's flush: 2.4 ms on a Mac, more on a phone.
+
+**What we could take from them**, none of it done, each to measure first:
+
+1. **A checksum in the record** (BlueStore). Computed while the bytes are staged (they pass
+   through anyway), and checked when an object is read whole, it would find a torn file
+   after a power cut and a file changed from outside at the same size, the two things the
+   repair cannot see. Content-keyed files already have their digest in the key; this is
+   for the others (URL-keyed images).
+2. **Group commit** (ext4, RocksDB). Writes that arrive together (a screen of thumbnails)
+   committed in one transaction: one flush for the burst. A write's acknowledgement then
+   waits for its group. The notes' clearing is batched this way already.
+3. **Fewer calls to the database** on a phone. Most of a write's 21 calls are
+   `idb_sqflite`'s translation of one IndexedDB transaction into SQL. `sqflite_common_ffi`
+   on iOS and Android (no platform channel) is the first thing to measure.
+4. **Small objects in the database** (BlueStore's deferred writes; SQLite below 100 KB):
+   option D below.
+5. **No flushes for a cache that may be lost** (DiskLruCache): a cache partition could skip
+   its folder flushes, the 1.1 ms of Apple's barrier. Not without (1): after a power cut a
+   record could name a file that is not whole.
 
 ## Options
 
@@ -232,7 +278,7 @@ originals: a handful of files) is repaired before the backend is used, with the 
 held, which takes milliseconds and needs no concurrency rules. Files removed or added from
 outside are found by reads and by a scheduled sweep that walks the partition a page at a
 time, deciding each key while its file operations are held, so it needs no change notes.
-**What it removes:** the change notes, the lease, the generations, adoption on lookup, and
+**What it removes:** the change notes, one runner at a time, the generations, adoption on lookup, and
 the snapshot for caches. **What it costs:** a cache downloads again after a lost database,
 which is rare.
 
@@ -276,10 +322,11 @@ names is garbage. It removes the rename over a key and the settle step (edge cas
 E9), but not the repair of a lost database, which can no longer tell from the files which
 version of a key was the live one.
 
-**Recommended now: A, made incremental and lean** (B was rejected). The repair stays the
-way to recover a lost database. What changes: a sweep that compares one folder's files
-with that range's records at a time, a little at every open and timed pass, and remembers
-where it is, so that over days of use every file and record is compared (files added from
-outside included) with one folder's names in memory; sharded keys, so a folder stays
-small; the platforms' own locks instead of the timed lease; and the folder flush of point
-3. D is worth doing later for small images.
+**Chosen (owner, 2026-11-29): A, made incremental** (B was rejected). The repair stays the
+way to recover a lost database. Done: a sweep, the same exact repair run as routine a few
+pages at each open and timed pass, remembering where it is, so that every file and record
+is compared once a day of use (files added from outside included); a listing in key
+order, one folder's names in memory (point 5); the platforms' own locks in place of the
+timed lease, documented as load-bearing only for "the work is not done twice"; the folder
+flush of point 3, with the barrier on Apple platforms; and the Windows rename of point 4.
+Undecided: sharded keys (point 5). D is worth doing later for small images.

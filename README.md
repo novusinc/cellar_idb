@@ -47,11 +47,15 @@ and nothing lists the partition to find out. A note names a place and not an act
 one twice, or late, undoes nothing.
 
 **A repair** compares a partition's files with its records, key by key, and changes only
-what differs. It runs only for a database that was lost, failed its check, or whose files
-were removed from outside, never as routine. It runs in the background, in pages a lookup
-waits about a hundredth of a second for; it writes down how far it got so that an
-application closed in the middle goes on from there; one connection runs it at a time, by a
-lease in the database; and a lookup that arrives before it reaches a key finds the file and
+what differs. It runs whole, in the background, for a database that was lost or failed its
+check, or whose files were purged from outside; and as routine, a **sweep**, once a day
+(`sweepEvery`), a few pages at each open and timed pass while the application is in use,
+so files removed or added from outside here and there are found. It reads the files in key
+order a folder at a time (`DataStore.listInOrder`), in pages a lookup waits about a
+hundredth of a second for; it writes down how far it got so that an application closed in
+the middle goes on from there; one runner at a time holds a `RepairLock` that the platform
+releases when its holder goes (`navigator.locks` in a browser, a file lock across desktop
+processes); and a lookup that arrives during a repair after a loss finds the file and
 makes its record at once. While it is pending the database notes every key the cache
 changes, and the repair leaves those alone, so a listing older than a change is never
 trusted and no clock decides anything ([docs/DESIGN.md](docs/DESIGN.md), section 6).

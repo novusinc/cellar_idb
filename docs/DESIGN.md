@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-29 (the repair made exact and single-runner; a hot journal rolled back before the look)
+Created 2026-11-29 · Updated 2026-11-29 (the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed; three races the scenarios found)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -26,7 +26,7 @@ this design, and the options it suggests, are in [PRIOR_ART.md](PRIOR_ART.md).
 
 | Piece | What it is | Where |
 | --- | --- | --- |
-| `DataStore` | bytes only: an object is one file at its key. `FileDataStore` (native files), `OpfsDataStore` (browser) | cellar (the fork) |
+| `DataStore` | bytes only: an object is one file at its key. `FileDataStore` (native files), `OpfsDataStore` (browser). It can walk its keys in order, from after a key (`listInOrder`), one folder's names at a time | cellar (the fork) |
 | `.cellar_staged/` | a folder inside each data store for bytes that are not an object yet. A key's segment cannot begin with a dot, so no key can name it; `list` does not show it; `deletePrefix` and `sweepLeftovers` leave it alone | cellar (the fork), `DataStore.stage` and `promote` |
 | `IdbFileMetadataStore` | the database: cellar's `FileMetadataStore`, and the journal (`JournaledMetadataStore`) | this package |
 | `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**, over one data store and the shared database | this package |
@@ -48,7 +48,7 @@ through `idb_sqflite` elsewhere, sembast in memory in tests). Layout version 2.
 | `records` | `[partition, key]` | `size`, `contentType`, `lastModified`, `lastAccessed`, `accessCount`, `lastUsed` (the later of written and read), `staged` (the staged object its bytes are promoted from), `metadata` (the caller's). Times are whole microseconds |
 | `totals` | `partition` | `bytes`, `count`. Changed in the transaction of the record, so "how many bytes" is one row read and never a count or a sum |
 | `operations` | auto-increment | the journal: `{partition, key}` or `{partition, prefix}`, and when. Nearly always empty |
-| `repairs` | `partition` | whether the partition's records have been checked against its files in this database; for a repair that is not done, its generation, the last key it dealt with, which runner holds it and until when (a lease), the prefixes the cache changed meanwhile, and its counts |
+| `repairs` | `partition` | whether the partition's records have been checked against its files in this database; for a repair that is not done, its generation, the last key it dealt with, whether it is a routine sweep, the prefixes the cache changed meanwhile, and its counts; when the last one finished |
 | `changed` | `[partition, key]` | while a partition's repair is pending, the keys the cache changed since it became pending (section 6). Empty otherwise |
 
 `records` has four indexes, each led by the partition so that every order is a range over
@@ -189,16 +189,29 @@ commit that fails discards the staged bytes: no record names them.
 
 ### Durability
 
-- Staged bytes are flushed (`fsync`) before the commit, so a committed record never names
-  bytes that are only in a write cache.
+- Staged bytes are flushed (`fsync`) before the commit, and so is the staged folder, so a
+  committed record never names bytes, or a name, that are only in a write cache.
+- **A promotion flushes the folder it renames into**, and a folder made for a key is flushed
+  in its parent (the fork's `FileSystemOs.syncFolder` and `createFolder`, PR #35). `dart:io`
+  cannot flush a folder (`File.open` refuses one), so the folder is opened read only and
+  synced through `dart:ffi`: an `fsync` on Linux and Android, and `F_BARRIERFSYNC` on macOS
+  and iOS, where an `fsync` lets the drive write later data before earlier data. Windows
+  needs neither: its rename (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, what `dart:io`
+  calls) returns once it is on the disk. Measured on macOS, a file flush and a rename take
+  0.24 ms; with an `fsync` of both folders 0.27 ms; with the barrier 1.36 ms; with
+  `F_FULLFSYNC` 10.8 ms (`tool/bench_folder_sync.dart`).
+- **On Windows the rename replaces the key in one step** (the fork's PR #34). cellar's
+  `renameOver` deleted the old file first, so that it could go while open, and left a
+  moment with no file at the key; it now tries `File.rename` first, an atomic replace, and
+  falls back to the delete only when that is refused (the old file held open).
 - The commit is the database's: SQLite's journal, IndexedDB's transaction. This package
   changes no durability setting.
-- **A rename is not on the disk the moment it returns.** After a power cut a promotion can
-  be undone although its note was already cleared: the bytes are back in the staged folder,
-  the record names them, nothing is owed. So `recover` never discards staged bytes on sight:
-  for any that have no note it asks the records (`keysNamingStaged`, one walk of the
-  partition's records, made only when such bytes exist), and settles the key of any that a
-  record names. A test builds exactly that state.
+- **A browser's OPFS has no flush**, and its `move()` is not promised to be atomic. So
+  `recover` never discards staged bytes on sight, in case a power cut undid a promotion
+  whose note was already cleared (as it could before the folders were flushed): for any
+  staged bytes with no note it asks the records (`keysNamingStaged`, one walk of the
+  partition's records, made only when such bytes exist), and settles the key of any that
+  a record names. A test builds exactly that state.
 
 ## 4. Recovery at open
 
@@ -208,9 +221,14 @@ recover(olderThan):
       settle its key, or its prefix
   clear those notes
   for each staged object left (older than olderThan, and not one this backend is committing):
-      if a record names it: settle that record's key      (the power cut above)
-      else:                 discard it                     (a write that never committed)
+      if a record names it:              settle that record's key   (the power cut above)
+      else, if this backend is staging
+            nothing at this moment:      discard it                 (a write that never committed)
 ```
+
+A staging's bytes are on the disk before its id is known, so while this backend is in the
+middle of one, nothing unnamed is thrown away; the next look does it (edge case E33). Another
+tab knows a staging under way only by its age, which is why the grace is there.
 
 Its cost is the work that was interrupted, not the size of the cache: measured, 2.5 ms with
 nothing owed and 38 ms with 100 notes owed, over 2,000 objects. The one part that grows
@@ -219,10 +237,14 @@ no note.
 
 `reconcile` (which cellar's lifecycle calls before each timed pass) runs the same `recover`
 with a grace of a minute, for what a process that died elsewhere (another tab) left owed.
+A staging of another tab that takes longer than that grace (a stream that stalls) can be
+taken for a leftover. Its write then fails with a `WriteError` whose cause is
+`StagedBytesLost`, and nothing is left at the key, instead of being acknowledged with the
+previous bytes there (edge case E35).
 
 After `recover`, `open` takes up a repair that is pending (section 6), or, when there is
-none, makes the two looks of section 5: the sixteen oldest records, before it returns, and
-the next records in turn, in the background (`checked`). About 5 ms for 256 here.
+none, looks at the sixteen oldest records before it returns, and runs a step of the sweep
+(section 6) in the background (`checked`).
 
 ## 5. What the journal cannot know
 
@@ -230,7 +252,8 @@ The journal covers every change the cache makes. It cannot see changes made from
 
 - **A file removed from outside** (the OS clearing a cache folder, a user, a cleaner).
   Three things look for one, each cheap, at the open and at every timed pass (cellar's
-  lifecycle, hourly by default):
+  lifecycle, hourly by default), while the application is in use: a phone gives an
+  application no time in the background, so nothing here runs on a schedule:
   - **Every read.** A read that finds no file for a record drops the record, tells
     `onLost`, and throws `FileNotFoundError`, so the cache stops offering what it does not
     have. Every object that is used is checked by its use.
@@ -238,21 +261,19 @@ The journal covers every change the cache makes. It cannot see changes made from
     oldest first (Android trims an app's cache oldest first), so sixteen of the oldest
     tell at once. If one is gone, the partition is repaired: a purge rarely takes one file,
     and the walk is what finds the rest.
-  - **The next records in turn.** Files removed here and there (a cleaner, a user, a
-    partial trim) are what no sample of the oldest would see: in a partition of thousands,
-    a sample of sixteen almost never would. So each look also takes the next records after
-    where the last look stopped (`nextToCheck`; the place is kept in the database, so it
-    survives the application closing) and looks at each one's file. A look takes a
-    fiftieth of the partition, at least 256 records and at most 4,096, so every record's
-    file is looked at within 50 looks for a partition of up to 204,800 records (a few
-    opens and timed passes a day: about a week). Measured here: 256 records and their files
-    in about 5 ms, so a look at 1,000 (a partition of 50,000) is about 20 ms, in the
-    background. A file found gone is dropped; more than one in sixteen gone means files
-    went in bulk, and the partition is repaired.
+  - **The sweep.** Files removed here and there (a cleaner, a user, a partial trim) are
+    what no sample of the oldest would see: in a partition of thousands, a sample of
+    sixteen almost never would. So the partition is **repaired as routine**: once a
+    sweep has finished, the next begins `sweepEvery` later (a day by default), and each
+    open and timed pass takes a step of it, `sweepPagesPerStep` pages (5 by default), in
+    the background, from where the last step stopped. It is the repair of section 6, with
+    its exact rules, its cursor in the database and its listing in key order, so a sweep
+    finds every difference there is, not a sample. A partition of 50,000 objects in sync
+    is about 3 s of work in all, spread over the steps of a day or two.
 
   The open looks too, because the OS clears caches while the application is closed, and
   the lifecycle's first timed pass comes an hour after the open, which a short session
-  never reaches. None of the three lists the folder.
+  never reaches.
 - **A file put at a key from outside** is not an object (a lookup does not find it), and is
   only found by a repair, which gives it a record. A delete of its key removes it (section 3).
 - **A file changed from outside to other bytes of another size** is found by a repair, which
@@ -266,14 +287,22 @@ The journal covers every change the cache makes. It cannot see changes made from
 
 ![A repair walks the files and the records once in key order, a page at a time, leaves alone what the cache changed meanwhile, and writes down how far it got](images/a-repair-in-key-order.svg)
 
-**When it runs.** Only when a partition's records may not match its files: the database is
-new (first install, where it finds nothing), it was lost or set aside and made again
-(section 8), its consistency check failed, or the looks for files removed from outside found
-a purge (section 5). Never as routine and never on a timer: a timed pass starts one only
-when its looks find files gone in bulk. Whether one is pending is a row of the database (`repairs`): a
-partition with no row is pending from the start, which is exactly what a new database looks
-like, so nothing has to remember to ask for it. `markRepairNeeded` marks a partition
-again. `repair` on a partition that is in sync leaves it as it is.
+**When it runs.** Two kinds, one walk:
+
+- **A repair after a loss** (recovery), when a partition's records may not match its
+  files: the database is new (first install, where it finds nothing), it was lost or set
+  aside and made again (section 8), its consistency check failed, or the looks for files
+  removed from outside found a purge (section 5). It runs whole, in the background, from
+  the open; while it is unfinished, lookups adopt files whose records are not back yet,
+  and the snapshot is not written.
+- **A sweep**, the routine one (section 5): begun `sweepEvery` after the last finished,
+  only on a partition in sync (`startSweep`), and run a few pages at each open and timed
+  pass. A mark during a sweep makes it a repair after a loss.
+
+Whether one is pending is a row of the database (`repairs`): a partition with no row is
+pending from the start, which is exactly what a new database looks like, so nothing has to
+remember to ask for it. `markRepairNeeded` marks a partition again. `repair` on a
+partition that is in sync leaves it as it is.
 
 **What it does.** It is a repair, not a reload: it reads the partition's files and its
 records **once, both in the order of their keys**, compares them key by key, and changes
@@ -291,10 +320,11 @@ nothing. After a lost database every file is without a record, so every record i
 
 ### Changes the cache makes while it walks
 
-The listing is taken once, before the walk, and the walk of a large partition takes
-minutes, while the application goes on writing and deleting; the journal settles a change
-and clears its note in about a second. So when the walk reaches a key, the listing may
-describe a file the cache has since replaced or deleted. Two cases, each now a test:
+The walk reads the files in key order as it goes (`listInOrder`, folder by folder), and
+the walk of a large partition takes minutes, or the steps of a day, while the application
+goes on writing and deleting; the journal settles a change and clears its note in about a
+second. So when the walk reaches a key, what the listing said of it may describe a file the
+cache has since replaced or deleted. Two cases, each now a test:
 
 - a file deleted after the listing (the application deleted it, or evicted it) looks like
   a file with no record, and would be **given a record for bytes that are gone**;
@@ -343,43 +373,42 @@ which counts the records that are back so far, and `list`, which shows those.
 
 ### One runner at a time
 
-**What the lease is.** Two fields in the partition's row of `repairs`: which connection is
-running the repair (`owner`, a random id each store makes when it opens) and until when
-(`leaseUntil`). Each page writes them again in its own transaction, so a runner that is
-alive renews its lease every few milliseconds (a page is 50 records written, or 1,000 looked
-at, about 10 to 20 ms). It costs no extra write: a page writes its row anyway, to say how
-far it got, and the lease rides in it. **It restricts one thing: who runs the walk of that partition.**
-Reads, writes, deletes, lookups and evictions are not affected, in any tab; the only
-waiting a repair causes is for the page in hand.
+`ComposedBackend` runs a partition's repair holding a **`RepairLock`** named for the
+database and the partition (`cellar_idb:<database>:<partition>`), from the start of a run
+to its end, with no timer. **It restricts one thing: who runs the walk of that
+partition.** Reads, writes, deletes, lookups and evictions are not affected, in any tab;
+the only waiting a repair causes is for the page in hand.
 
-**Why a lease and not a lock.** A browser tab can be closed or frozen, and a process can be
-killed, without giving anything up. A lease needs nothing to be given up: it runs out.
+**Each implementation is a lock the platform releases when its holder goes away**, so it
+cannot be left held:
 
-**Why 30 seconds.** Long enough that a runner that is alive never loses it: a page takes
-milliseconds, and even a stall of seconds (a garbage collection, slow storage, a tab the
-browser throttles in the background) leaves it in hand; with a pause between pages, the
-lease is three pauses when that is longer. Short enough that when a runner dies, another
-connection takes the repair over soon. A lease is a promise "I am working on this", so
-waiting for one that was not kept costs only time, never a wrong record.
+| | Shared by | Released when |
+| --- | --- | --- |
+| `InProcessRepairLock` (the default outside a browser) | one process (a phone; a desktop application that runs once) | the body ends; the process ends |
+| `FileRepairLock(directory)` | the processes of a desktop application that may run twice over one folder | the body ends; the operating system, when the process ends however it ends (a test kills the holder with `SIGKILL` and takes the lock at once) |
+| `WebLocksRepairLock` (the default in a browser) | every tab and worker of the origin (`navigator.locks`) | the body ends; the browser, when the tab is closed or discarded |
+
+A body ends when its backend is disposed: the run stops at its next page. The one way a
+lock is held long is a holder alive and not running: a tab the browser has frozen keeps
+its lock until it is thawed or discarded. Another tab then does not repair the partition
+meanwhile, and its lookups find objects whose records are not back yet by looking for
+their files, as they do during any repair.
+
+**What depends on the lock, and what does not.** It is load-bearing for one guarantee:
+**the work is not done twice**. A second runner that asks **waits**, and when it gets the
+lock finds the work done, or takes up what is left; so a partition is listed and compared
+once, and the counts are those of one walk. Waiting, not giving up, is what makes sure a
+repair that was asked for is run: a runner that gave up the moment another held the lock
+missed a repair marked just as the other let go (found by a scenario seed). **No record and
+no file depends on the lock.** Each page is its own transaction that checks the repair is
+still its own (the same generation, not finished) and leaves alone what the cache changed,
+so two runners at once, should a lock ever fail, would each be right, and the second would
+stop at its first page after the first finished (a test runs two at once).
 
 - **In one store**, a second call gets the run in hand.
-- **Across connections to one database** (browser tabs; two processes on a desktop), the
-  runner holds a **lease** in the partition's row, renewed by every page. Another
-  connection that finds a lease less than 30 s old does not run, and is told so
-  (`RepairState.heldElsewhere`); `ComposedBackend` looks again once the lease could have run
-  out, and so does every open and timed pass.
-- A runner that is killed leaves its lease, which runs out. One that is stopped (its
-  backend disposed) gives it up at once.
-- **Where one process owns the database** (a phone, a desktop app: `staleAfter` zero), a
-  lease found at the open can only be a dead process's, and is taken at once (`takeOver`),
-  so a relaunch after a crash goes on with the repair without waiting.
-- A runner whose repair was **marked again** (a new generation) or **taken over** stops at
-  its next page without writing; its backend begins again with a new listing.
-- A lease that ends further ahead than a lease is long was written by a clock that has
-  since been put back, and counts as run out.
-
-Two runners at once would be wasteful, not wrong: every page decides in its own
-transaction, from the database as it is.
+- A runner whose repair was **marked again** (a new generation) stops at its next page
+  without writing; its backend begins again with a new listing.
+- A sweep step lets go of the lock after its pages, and takes it again at the next look.
 
 ### Built for being interrupted
 
@@ -421,10 +450,12 @@ files took 28 s and one of 500,000 took 166 s, in the background. A partition of
 application holds far fewer: a gigabyte of files of 100 KB to 1 MB is 1,000 to 10,000 of
 them, a repair of 0.3 to 3 s here.
 
-**Energy.** The work is done once per loss of the database, and is the figures above; a
-pause between pages (`repairPause`) spreads it and does not reduce it. Pages smaller than
-50 would cost more, since each is a flush of the disk. Nothing runs on a timer: a timed
-pass looks at a few hundred records' files and lists nothing.
+**Energy.** A repair after a loss is the figures above, once per loss; a pause between
+pages (`repairPause`) spreads it and does not reduce it. Pages smaller than 50 would cost
+more, since each is a flush of the disk. The sweep is a partition in sync walked once a
+day by default (3 s for 50,000 objects here, mostly the listing), in steps of a few pages
+while the application is in use; `sweepEvery` trades how soon a file removed from outside
+is found for that work.
 
 ### Why a page is 50 writes
 
@@ -449,12 +480,19 @@ fast (a page of one is 92 s for what 50 does in 14 s) and so does the energy it 
 since each page is a flush of the disk; above 50 it is barely faster and a lookup waits for
 the page in hand. At 50, a lookup waits less than one frame.
 
-### What it does not do yet
+### The listing, in key order
 
-The files are listed whole and sorted in memory before the walk (`DataStore.list`), so a
-run that is resumed lists again, and the list is held in memory. For a partition of
-hundreds of thousands of files, a `DataStore` listing that is itself in key order and can
-start after a key would remove both (section 10).
+The walk reads the files with `DataStore.listInOrder(after:)` (the fork's PR #36): a
+folder at a time, each folder's entries sorted with a folder sorting as `name/` (so the
+keys come out in the order of strings, the database's order), folders that lie wholly
+before `after` skipped without being read. A run that is resumed lists only what is left;
+only one folder's names are in memory at once; and a folder that is removed while the walk
+is in it (a sign-out) is empty, not an error (found by a scenario seed). Measured over
+50,000 files laid out as this application does (`user/<uid>/<fileId>/<md5>`,
+`tool/bench_listing_memory.dart`): the whole listing held, as before, grew the process by
+61 MB; the walk by folders, 14 MB, the largest folder holding 50,000 names. With the
+`<fileId>` folders spread over 256 shards (`user/<uid>/<ab>/<fileId>/…`), it is 5.2 MB,
+the largest folder 256 names; whether to shard the keys is open (section 10).
 
 ## 7. The snapshot
 
@@ -562,27 +600,21 @@ phone they are the figure to measure first.
   for a lookup to succeed. The factory is the application's to pass: `sqflite_common_ffi`
   also runs on iOS and Android (SQLite through `dart:ffi`, each call a message to a
   background isolate, no platform channel), and is the one to measure against it.
-- **After a power cut (not a kill), the last writes may be lost.** Their bytes are
-  flushed, but not the folder after a file is created or renamed, and a name that is not
-  on the disk can be lost with the power; `dart:io` has no call for that, as far as could
-  be found. The database stays consistent with what is left (edge case E1, and a read drops
-  a record whose file is gone), but those writes are gone. A native `fsync` of the folder
-  through `dart:ffi` would close it ([PRIOR_ART.md](PRIOR_ART.md), point 3).
-- **On Windows, the rename is not atomic.** cellar's `renameOver` moves the old file away
-  (so that it can go while it is open) and then renames, so for a moment there is no file
-  at the key. The journal finishes the rename after a crash, and a read through the same
-  backend waits for it (E4); another process could see the gap. `dart:io`'s own rename is
-  an atomic, write-through replace (`MoveFileExW`), and the fix is to try it first
-  ([PRIOR_ART.md](PRIOR_ART.md), point 5).
+- **The folder flushes and the Windows rename are in fork PRs (#35, #34)** that this
+  package's pin includes; until they merge upstream, they are ours to keep.
 - **In a browser, OPFS's `move()` is not promised to be atomic**, and has no flush; the
   journal is what keeps a key right after a crash.
-- **The file listing is whole and in memory** (section 6): measured, the process grew by
-  about 62 MB while a listing of 50,000 files was held, for the length of the repair
-  (`tool/bench_listing_memory.dart`). A `DataStore.list` in key order
-  that can start after a key would let a resumed repair skip what it has done on the file
-  side too, and hold one directory's names at a time.
+- **One folder's names are in memory during a walk** (section 6): 14 MB at 50,000 objects
+  in one user's folder, the layout of today. Sharding the keys (`user/<uid>/<ab>/…`) would
+  make it 5.2 MB; it changes every key, and is the owner's decision.
 - **Two backends over one store** (two tabs) need the caller to serialize operations on one
   key. The app this was built for does, with Web Locks.
+- **Another tab knows a staging under way only by its age.** One that takes longer than
+  the grace (a minute, or `staleAfter`) can be taken for a leftover, and its write fails
+  (edge case E35) rather than being acknowledged. Whether each platform's file locks
+  narrow this further (a browser, or Windows, refusing to remove a file a writer holds
+  open) was not checked. A staging's owner made known to other tabs (its id naming a
+  lock its process holds) would close it; not done.
 - **A move across partitions** is a copy and a delete, as in cellar. The database could do
   it as one transaction and one logged rename; it is not written.
 - **The snapshot is native only.**
@@ -660,31 +692,29 @@ The first version left alone records committed in the minute before the repair b
 depends on the clock (a clock put back, or a write that settles more than a minute after its
 commit because the queue was long or the app was suspended, defeats it), and it did nothing
 for a file deleted after the listing, which came back as a record with no file. Noting the
-changes is exact and needs neither. The only clock left in the repair is the lease's, and a
-wrong one there costs a delay or a second runner, never a wrong record.
+changes is exact and needs neither. No clock is left in the repair: one runner at a time
+is a lock the platform releases, not a lease that runs out.
 
 **What if two tabs, or two processes, repair at once?**
-They do not: the runner holds a lease in the partition's row, renewed by each page, and a
-second connection that finds it fresh leaves the repair alone. If the lease is wrongly
-thought to have run out, the old runner stops at its next page, which checks that the
-repair is still its own; and even two runners at once would be wasteful, not wrong, since
-each page decides from the database as it is, in its own transaction.
+They do not: the runner holds the partition's `RepairLock` (section 6), and a second waits
+for it, then finds the work done. Should a lock fail, two runners would be wasteful, not
+wrong: each page decides from the database as it is, in its own transaction, and the
+slower stops at its next page once the other has finished.
 
 **Does it run every hour?**
-No. The timed pass (cellar's lifecycle, hourly by default) and the open look for files
-removed from outside: sixteen of the oldest records, and the next records in turn (section 5).
-A repair runs only when those find files gone in bulk, when the database is new or failed
-its check, or to finish one that was cut short.
+The sweep runs a few pages at each open and each timed pass (cellar's lifecycle, hourly by
+default), and rests `sweepEvery` (a day) once it has finished; so a partition is walked
+once a day, in steps, while the application is in use. A repair after a loss runs whole,
+when the looks find files gone in bulk, when the database is new or failed its check, or
+to finish one that was cut short.
 
 **A repair of a partition in sync is cheap. Why not run one at every open?**
 Its database part is cheap (0.22 s for 50,000 records here); listing the files is not
 (about 2 s for 50,000 here, one look at each file's size and time, and several times that
-on a phone), and it would hold the whole listing in memory, at every launch, while the
-application starts. It would also find nothing the journal has not already kept in sync:
-only the outside world can put a partition out of sync, and the looks of section 5 find
-that a fiftieth of the partition at a time, at milliseconds a look, so that every file is
-looked at within 50 looks instead of all of them at every launch. A repair does run at
-the open when one is pending.
+on a phone), at every launch, while the application starts. It would also find nothing the
+journal has not already kept in sync: only the outside world can put a partition out of
+sync. So the sweep does the same walk once a day, a few pages at each look, instead of at
+every launch; a repair does run at the open when one is pending.
 
 **Which differences does a repair put right?**
 A file with no record (it is given one), a record with no file (it is dropped), and a record
@@ -699,34 +729,42 @@ writes, overwrites, deletes, an eviction pass and a timed pass of a healthy part
 
 **How do I know the guarantees hold?**
 Each is a test, and each test was checked by breaking the code it guards and watching it
-fail (64 mutations; where a test passed with the guarantee broken, as six did at first,
+fail (67 mutations; where a test passed with the guarantee broken, as six did at first,
 the test was rewritten, or one written, until it did not). Section 12 lists every guard
-that is there for an edge case, with its test. `test/scenarios_test.dart` runs
+that is there for an edge case, with its test. The scenarios (`test/support/scenarios.dart`,
+run over files and SQLite by `test/scenarios_test.dart` and over OPFS and IndexedDB in
+Chrome by `test/platform/web/scenarios_web_test.dart`) run
 seeded lives of an application against a model of what may be at each key: one tab or
 two, callers writing, reading, copying, deleting and signing out at once, kills at any point
 of any operation, sessions cut short in the middle of a repair, files removed from outside
 while it runs and while it is closed, the database deleted or corrupted, the snapshot
 deleted, files appearing with no record. Every read must return a version the model
-allows; after every open nothing is owed or staged; after every session that ran its course
+allows, and every write's bytes are at its key the moment it is acknowledged; after every
+open nothing is owed or staged; after every session that ran its course
 every record has its file and every file its record; after every seed and a full repair,
 everything is exactly in sync. Writing its model found the delete of section 6 that a
 walk undid; running it found the delete of section 3 that left a file put there from
 outside, and, under load, the look for lost files that could drop a write's new record
-(E32); and the kill test, run again and again, found the journal of section 8. `test/crash_windows_test.dart` makes each kill of section 3
+(E32), a staging under way taken for a leftover (E33), a look for a lost file racing
+another tab's rename (E34), and a repair lock that gave up instead of waiting; and the
+kill test, run again and again, found the journal of section 8. `test/crash_windows_test.dart` makes each kill of section 3
 happen with a data store that dies at a chosen step. `test/kill_test.dart` sends a real
 `SIGKILL` to a process doing concurrent writes, overwrites and deletes, six times, and
 after each asserts the invariant, that every object's bytes are those of the version its
 record names, and that every acknowledged operation is exactly what is there. The same
-store tests run on sembast, SQLite and real IndexedDB in Chrome (as JavaScript and as
-WebAssembly), and
-the backend passes cellar's own conformance battery over files and over OPFS.
+store tests run on sembast, SQLite and real IndexedDB in Chrome, and so do the backend's
+(`test/support/backend_battery.dart`: over files on the VM, over OPFS in Chrome), both as
+JavaScript and as WebAssembly; and the backend passes cellar's own conformance battery
+over files and over OPFS. In a browser there is no database file to damage, no snapshot
+and no path to import from, so a seed's steps of that kind do nothing there.
 
 **What changed in cellar for this?**
-Three things, each a pull request to the fork: the conformance battery as a package of its
+Each change is a pull request to the fork: the conformance battery as a package of its
 own, `cellar_test`, so that a backend outside cellar can run it; `FileMetadataStore.repair`
-taking the partition; and the two-step write on `DataStore` (`stage`, `promote`,
-`discardStaged`, `listStaged`, `stageFile`, `returnStaged`). The one-step `write` is
-unchanged, and nothing in cellar's core depends on this package.
+taking the partition (#32); the two-step write on `DataStore` (`stage`, `promote`,
+`discardStaged`, `listStaged`, `stageFile`, `returnStaged`, #33); the Windows rename in
+one step (#34); folders flushed (#35); and `DataStore.listInOrder` (#36). The one-step
+`write` is unchanged, and nothing in cellar's core depends on this package.
 
 ## 12. Edge cases: code that is there because something went wrong
 
@@ -757,8 +795,8 @@ until it did not.
 | E12 | The walk misjudges what the cache changed after its listing: a delete ahead of it comes back as a record with no file; a record whose bytes landed late is dropped | `_noteChanged`, `_leftAlone`, the walk's `leftAlone` | reading the walk against the owner's questions | the tests of "what the cache changes while a repair walks" |
 | E13 | A write committed before the mark, whose bytes land after the listing, is dropped | `_markNeeded` (owed notes become change notes) | the same | "a write whose file lands after the listing keeps its record, whatever the clock says" |
 | E14 | A mark between the listing and the start of the run: the run takes the new generation with a listing from before it | `ComposedBackend._listing` (listed when listened to), the generation checked by each page | a test | "a listing is taken after the repair it is for is taken, so a mark that comes between is never missed" |
-| E15 | Two tabs or processes each run the walk | the lease: `_heldElsewhere`, the claim, the owner checked by each page, `_releaseLease` | the owner's question | the tests of "one runner at a time, across connections" |
-| E16 | A relaunch after a crash in the middle of a repair waits 30 s for the dead process's lease | `takeOver`, passed by `ComposedBackend` when one process owns the stores | the kill test | "an open where one process owns the stores takes up a repair whose runner was killed, without waiting for its lease" |
+| E15 | Two tabs or processes each run the walk; or one that finds the lock held gives up, and a repair marked just as the holder lets go is never run | `RepairLock` (waits; held from the start of a run to its end), `ComposedBackend._startRepair` | the owner's question; a scenario seed (the giving up) | "a second backend over the same database waits for the lock, and finds the repair done"; "two runners at once leave the partition right, and the slower stops once the other is done"; the tests of `repair_lock_battery.dart` |
+| E16 | A lock left held by a process that died stops every later repair | each `RepairLock` is released by the platform when its holder goes (`FileRepairLock`: the operating system; `WebLocksRepairLock`: the browser), and by a disposed backend | the owner's decision to replace the lease | "a repair lock held by a process that is killed is free at once"; "a backend that is disposed gives the lock up, and another takes the repair on" |
 | E17 | A delete with no record leaves a file at the key: one put there from outside (a read still returns it), or one whose record a repair has not brought back (the walk brings it back) | `removeLogged`, `removePrefixLogged` (a note even with no record) | a scenario seed, and the scenario tests' model | "a delete of a key with a file put there from outside, and no record, removes the file"; "a delete of a key whose record is not back yet deletes its file too" |
 | E18 | During a repair, an object whose record is not back yet is missing to lookups, copies and metadata changes | `ComposedBackend.head` (adopts), `_bringBack`, `copy` | the scenario tests' model | "an object looked up before the repair reaches it is found, and its record made there and then"; "while a lost database is repaired, a delete of an object whose record is not back yet stays deleted" |
 | E19 | A record dropped by a read (its file gone) is made again from a listing that still shows the file | `commit`, `remove`, `removePrefix` note changes while pending | a mutation no test caught | "a record dropped because its file was gone is not made again from a listing that still shows the file" |
@@ -773,5 +811,8 @@ until it did not.
 | E28 | A change of package or layout damages the only copy | the copy before an upgrade, in `openSqliteMetadataStore` | design (D24) | "copies the file aside before it is opened, with its records" |
 | E29 | A journal left beside the path is rolled back into the new database | the set-aside moves the journal with the file | design; defence in depth since E25 | the outcome only: "a file set aside leaves no journal beside the new database" |
 | E30 | Files the OS cleared while the application was closed go unnoticed in short sessions | the looks at the open | the owner's question | "files the OS removed while the application was closed are noticed at the next open" |
-| E31 | Files removed here and there go unnoticed: sixteen of the oldest almost never see them | `ComposedBackend._checkInTurn`, `nextToCheck` | the owner's question | "files removed from outside here and there are found in turn, and dropped without a repair" |
+| E31 | Files removed here and there go unnoticed: sixteen of the oldest almost never see them | the sweep: `ComposedBackend._sweepStep`, `startSweep` | the owner's question | "finds files removed from outside here and there, and a file added"; "goes on from where it stopped, a step at each look, listing only what is left" |
 | E32 | A look for lost files reads a stale record, and a write of the key commits before the look drops it: the new record is dropped, the write's rename finds no record and deletes its bytes, and an acknowledged write is lost | `_dropIfLost` drops only an unchanged record (`removeIfUnchanged`, one transaction) | a scenario seed under load | "a look for lost files does not drop the record of a write committed meanwhile" |
+| E33 | A staging's bytes are on the disk before its id is known; a look for leftovers took one that looked old (a stalled stream, a clock ahead of the disk's) and discarded it, and the write was acknowledged with the previous bytes, or none, at the key | `ComposedBackend._staging`, read in `recover` | a scenario seed | "a staging under way is not taken for a leftover, however old it looks" |
+| E34 | A look for a lost file looked at the key, then at the staged place: another tab's rename between the two made both empty, and the record of a write in place was dropped | `_dropIfLost` (the staged place first, in the order a rename moves bytes) | a scenario seed with two tabs | "a look for a lost file that races another tab's rename keeps the record" |
+| E35 | Another process took a staging for a leftover between its commit and its rename: the write was acknowledged with the previous bytes, or none, at the key | `ComposedBackend._failIfLost` (compares the key's size; the write fails with `StagedBytesLost`, and the record and the file at the key go) | a scenario seed | "a write whose staged bytes another process removed fails, and leaves nothing at the key"; "a write whose bytes another settle put in place first succeeds" |
