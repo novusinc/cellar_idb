@@ -14,8 +14,9 @@ environment:
 
 # Every platform an application can run on: the browser through IndexedDB (and OPFS), and
 # the others through SQLite (`idb_sqflite` over `sqflite` or `sqflite_common_ffi`), with the
-# bytes in files. The tests run on the VM and in Chrome; the phone and desktop builds were
-# checked in a throwaway application (docs/DESIGN.md).
+# bytes in files. The tests run on the VM (macOS, Linux) and in Chrome. It was also run in a
+# throwaway application on the iOS simulator and an Android emulator; **not yet on Windows
+# or Linux desktop builds, or on a phone.**
 platforms:
   android:
   ios:
