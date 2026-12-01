@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-30 (what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-12-01 (a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -894,6 +894,22 @@ times: a file's time is what its record was given when it was written, and files
 times at different precisions. It does not read the bytes, so a file replaced from outside
 by other bytes of the same size is not found.
 
+**Can a directory that cellar's `FileSystemBackend` wrote be opened with this backend?**
+Nothing stops it, and nothing records which backend wrote a directory. What happens
+(tested): the objects stay, untouched and readable, and the partition's records are made
+from the files alone (key, size, time), by the repair. The `.meta.json` sidecars the old
+backend kept beside each object are not read, so the content types, the caller's metadata
+and the use of each object are lost, and **each sidecar is taken for an object of its own**:
+listed and counted in the totals (and, by design, evictable like any other). Nothing is deleted. The open
+now says so, once, through `onError`, as a `LegacySidecarsFound` (edge case E41). To keep the
+metadata, read the directory through `FileSystemBackend` and write it through this backend,
+which this package does not do for you; or start in a new directory. The other way round
+(a directory this backend wrote, opened with `FileSystemBackend`) is read: the old backend
+sees each file as an object with no content type or metadata, and ignores the database. On
+the web the two backends keep their bytes in different places (chunk records in IndexedDB,
+files in OPFS), so by construction the new one does not see the old one's data at all (not
+tested).
+
 **Is anything listed in normal use?**
 No. Tests wrap the backend and the data store, count listings, and assert zero across
 writes, overwrites, deletes, an eviction pass and a timed pass of a healthy partition.
@@ -994,3 +1010,4 @@ until it did not.
 | E38 | A sweep found a file of another size than its record's summed bytes, took the file's size as it does for any record, dropped the checksum with it, and the torn bytes were read back as the object | `IdbFileMetadataStore._repair` (the record dropped with a note), `ComposedBackend._settleDamaged` (the file deleted through the journal) | the sweep coming to run at every open | "a sweep takes a file of another size than its summed bytes for damage: the object goes"; "a repair that finds a file of another size than its summed bytes drops the record, with a note, and says so" |
 | E39 | `repaired` returned at once for a sweep that a timed pass (or the open) had asked for and not yet begun, which is its first moments: it reads where the last one stood, and marks the partition. A caller that waited for it then read the records and the totals while the sweep dropped a record between the two reads: a total one record short of its records | `ComposedBackend.repaired` (also waits for the sweep asked for, `_checking`) | a scenario seed (25, in about one run of six), after the sweep began to run at every open | "repaired waits for a sweep a timed pass asked for, though its repair has not begun" |
 | E40 | One settle at a time: a write that arrived while a burst was settling waited for the whole of it (94 to 102 ms against 6.4 alone, a write begun 20 ms into a burst of 50). A cost, not a wrong answer | `ComposedBackend._settleInOrder`, `_settlePending` (the settles that wait in the queue are one entry, sixteen at a time, a key asked for twice once) | the owner's question whether a burst delays the files the application waits for | "a burst's settles run together, at most sixteen at once"; "a key written twice in a burst is settled once, and the others are not held up"; "a settle that fails fails its own writes only, and is done again by the next read"; "a prefix delete in the queue between the settles of a burst leaves what it should" |
+| E41 | A directory written by `FileSystemBackend` is opened with this backend and nothing says so: each `.meta.json` sidecar is taken for an object of its own (listed, counted, evicted), and the content types and metadata it held are lost | `ComposedBackend._listNoticingSidecars`, `_noticeSidecar`, `_reportSidecars` (told once, when the repair's listing ends, through `onError`, as `LegacySidecarsFound`; nothing is deleted or skipped: a key that is a valid key of this backend must not be hidden) | the owner's question, asked of what happens when a backend is switched | "a directory the file system backend wrote is reported, and left as it was"; "a directory this package wrote is not reported, and neither is a key that only looks like a sidecar" |
