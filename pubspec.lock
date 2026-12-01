@@ -45,8 +45,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
-      resolved-ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      ref: f47d7c6d4a398e3160f66e6b93e508bccefd3fc8
+      resolved-ref: f47d7c6d4a398e3160f66e6b93e508bccefd3fc8
       url: "https://github.com/novusinc/cellar"
     source: git
     version: "0.0.0"
@@ -54,8 +54,8 @@ packages:
     dependency: "direct dev"
     description:
       path: cellar_test
-      ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
-      resolved-ref: "88dcf2a7e1ff4c0cb9d12856d2a84b45a1679203"
+      ref: f47d7c6d4a398e3160f66e6b93e508bccefd3fc8
+      resolved-ref: f47d7c6d4a398e3160f66e6b93e508bccefd3fc8
       url: "https://github.com/novusinc/cellar"
     source: git
     version: "0.0.0"

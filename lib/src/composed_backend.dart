@@ -108,8 +108,9 @@ class ComposedBackend
   /// before it returns (a purge of a cache folder takes those first), and then sweeps
   /// the whole partition in the background ([checked]), with [repairPause] between its
   /// pages: the backend is used meanwhile, and nothing waits for it. Its cost is a
-  /// listing of every file, however recently the last sweep ran: measured on a Mac, about
-  /// 1.5 s for 10,000 files laid out a folder a file. A timed pass ([reconcile]) takes up
+  /// listing of every file, however recently the last sweep ran: measured on a Mac for 50,000
+  /// files, 5.6 s laid out a folder a file and 0.9 s one name a file
+  /// (`tool/bench_key_layout.dart`). A timed pass ([reconcile]) takes up
   /// a sweep the application closed in the middle of, and begins one when the last
   /// finished more than [sweepEvery] ago, for an application left open for days.
   ///
