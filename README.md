@@ -17,7 +17,7 @@ and its total.
 
 | | |
 |---|---|
-| `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`, and the **journal** of the file operations the records imply. `records` (key `[partition, key]`) with four indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size`; `totals`, one row per partition, changed in the transaction of the record; and `operations`, the notes of file operations that are owed, nearly always empty. |
+| `IdbFileMetadataStore` | cellar's `FileMetadataStore` on `idb_shim`, and the **journal** of the file operations the records imply. `records` (key `[partition, key]`) with five indexes, each led by the partition: `lastModified`, `lastUsed`, `[accessCount, lastUsed]`, `size` and the digest in the metadata (`md5`, which `ComposedBackend.withMd5` looks up); `totals`, one row per partition, changed in the transaction of the record; and `operations`, the notes of file operations that are owed, nearly always empty. |
 | `ComposedBackend` | a cellar `StorageBackend` and `UsageSource` for **one partition**. Bytes are staged in a `DataStore`, one transaction writes the record and a note, and the file is made to match the record. It passes cellar's conformance battery, and a `Cellar` with a cap on write evicts through it without listing the partition. |
 | `openSqliteMetadataStore` (`cellar_idb_sqlite.dart`) | opens the SQLite file **and always returns a usable store**, protecting what is in it (below). |
 | `MetadataSnapshotter` | an hourly, atomic, gzipped copy of every record, from which a repair restores what the bytes do not say. |

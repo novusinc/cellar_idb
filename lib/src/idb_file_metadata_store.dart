@@ -13,6 +13,14 @@ const String _accessedAtKey = 'cellar.accessedAt';
 /// The key of the metadata the store keeps as fields, how many times it was read.
 const String _accessCountKey = 'cellar.accessCount';
 
+/// The metadata key whose value is the MD5 digest of an object's bytes, in base64 of the raw
+/// 16 bytes (as Cloud Storage reports it): the one key of a caller's metadata that a store
+/// keeps an index over, so that "which objects have this digest" is a lookup
+/// ([IdbFileMetadataStore.withMd5]) and not a scan of every record. The digest is the
+/// caller's: the store neither computes nor checks it, and an object written without it is
+/// simply not in the index.
+const String md5MetadataKey = 'md5';
+
 /// The largest integer a browser keeps exactly: the end of every range below.
 const int _maxInt = 9007199254740991;
 
@@ -21,10 +29,11 @@ const int _maxInt = 9007199254740991;
 /// memory in tests.
 ///
 /// **Layout.** Three object stores. `records` holds one record per object under the key
-/// `[partition, key]`, with four indexes, each led by the partition so that every order
+/// `[partition, key]`, with five indexes, each led by the partition so that every order
 /// is a range over one partition: `byModified` (`lastModified`, oldest written),
 /// `byUsed` (`lastUsed`, least recently used), `byCount` (`accessCount` then
-/// `lastUsed`, least frequently used) and `bySize` (`size`). `totals` holds one row per
+/// `lastUsed`, least frequently used), `bySize` (`size`) and `byMd5` (the digest in the
+/// metadata's [md5MetadataKey], for the records that have one). `totals` holds one row per
 /// partition, `{bytes, count}`, changed in the same transaction as the record, so "how
 /// many bytes" is a read of one row and never a count or a sum. `operations` holds the
 /// file operations that are owed (see [JournaledMetadataStore]): a row is written in
@@ -65,8 +74,9 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// and named the store of where each partition's repair stands [repairsStore]; at
   /// version 1 it was `rebuilds`, which the upgrade drops, so that each partition is
   /// checked once (a partition with no row is pending). Version 1 was only ever written
-  /// by development builds and the test fixtures.
-  static const int schemaVersion = 2;
+  /// by development builds and the test fixtures. Version 3 added [byMd5], which the
+  /// database fills from the records it already holds.
+  static const int schemaVersion = 3;
 
   /// The object store of the records.
   static const String recordsStore = 'records';
@@ -107,6 +117,10 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
 
   /// The index of size: `[partition, size]`.
   static const String bySize = 'bySize';
+
+  /// The index of the digest: `[partition, metadata.md5]`, a key path into the record's
+  /// metadata, so a record is in it when (and only when) its metadata has [md5MetadataKey].
+  static const String byMd5 = 'byMd5';
 
   /// Opens [name] on [factory] at [schemaVersion], creating the layout the first time.
   static Future<IdbFileMetadataStore> open(
@@ -157,6 +171,14 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
       }
       database.createObjectStore(repairsStore, keyPath: 'partition');
       database.createObjectStore(changedStore, keyPath: ['partition', 'key']);
+    }
+    if (event.oldVersion < 3) {
+      // A key path into the metadata: the records that have no digest are not in the
+      // index, and the database builds it from the records it already holds.
+      event.transaction.objectStore(recordsStore).createIndex(byMd5, [
+        'partition',
+        'metadata.$md5MetadataKey',
+      ]);
     }
   }
 
@@ -267,6 +289,15 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   @override
   Future<ObjectInfo?> get(String partition, String key) async =>
       (await entry(partition, key))?.info;
+
+  @override
+  Future<List<ObjectInfo>> withMd5(String partition, String md5) async {
+    final txn = _database.transaction(recordsStore, idbModeReadOnly);
+    final index = txn.objectStore(recordsStore).index(byMd5);
+    final rows = await index.getAll(KeyRange.only([partition, md5]));
+    await txn.completed;
+    return [for (final row in rows) _toInfo(_asMap(row))];
+  }
 
   @override
   Future<List<ObjectInfo>> list(String partition, String prefix) async {
