@@ -12,6 +12,18 @@ publish_to: none
 environment:
   sdk: ^3.12.0
 
+# Every platform an application can run on: the browser through IndexedDB (and OPFS), and
+# the others through SQLite (`idb_sqflite` over `sqflite` or `sqflite_common_ffi`), with the
+# bytes in files. The tests run on the VM and in Chrome; the phone and desktop builds were
+# checked in a throwaway application (docs/DESIGN.md).
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
 dependencies:
   # The fork of cellar (github.com/novusinc/cellar), by the commit this package is
   # tested with: the tip of its pull request #38, which takes the in-memory ledger out
