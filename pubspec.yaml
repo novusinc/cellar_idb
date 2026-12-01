@@ -13,10 +13,12 @@ environment:
   sdk: ^3.12.0
 
 dependencies:
-  # The fork of cellar (github.com/novusinc/cellar), by the commit of its `novus`
-  # branch this package is tested with: the merge of its pull request #37, which has
-  # the repair by partition (#32), the write in two steps (#33), the Windows rename
-  # (#34), the folder flushes (#35, #37) and the listing in key order (#36).
+  # The fork of cellar (github.com/novusinc/cellar), by the commit this package is
+  # tested with: the tip of its pull request #38, which takes the in-memory ledger out
+  # (a partition that enforces its cap on write needs a UsageSource, as this package's
+  # backend is) on top of the repair by partition (#32), the write in two steps (#33),
+  # the Windows rename (#34), the folder flushes (#35, #37) and the listing in key
+  # order (#36). The commit stays in the fork's history when #38 is merged.
   cellar:
     git:
       url: https://github.com/novusinc/cellar
