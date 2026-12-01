@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-12-01 (a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-12-01 (the notes of use grouped, and what deletes issued together cost; a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -199,7 +199,32 @@ group, each write reads the record it replaces after the writes before it, so tw
 of one key come out as one after the other; each total is written once. If the shared
 transaction fails, each write is committed again alone, so only one that fails alone
 fails. Reads of one record that arrive together share a transaction the same way.
-(`Grouped`, in `lib/src/grouped.dart`, does both.)
+(`Grouped`, in `lib/src/grouped.dart`, does all three.)
+
+**The notes of use are grouped too.** A read notes its use afterwards, in a write of its own,
+and a screen of images read for the first time (none noted in the last use window) made one
+write transaction for each, which a read made meanwhile had to wait behind: about 1.9 ms
+for each key. The notes that arrive while one is being committed now go together in one
+transaction; a key noted twice in a group is counted twice, in order, and one with no
+record is skipped. Measured on a Mac over SQLite, 5,000 entries (`tool/bench_batching.dart`,
+two runs of each, a burst of first reads of distinct keys begun together), the wait of a
+read made as the burst returns, and the time until the database is quiet:
+
+| Keys read | A read after them waited | Quiet after | Now: waits | Now: quiet after |
+| --- | --- | --- | --- | --- |
+| 10 | 13 to 19 ms | 15 to 20 ms | 1.5 to 1.7 ms | 4.9 to 5.9 ms |
+| 30 | 50 to 53 ms | 51 to 54 ms | 1.6 to 2.0 ms | 9.7 to 10.1 ms |
+| 100 | 190 to 195 ms | 191 to 196 ms | 1.5 to 1.7 ms | 19.9 to 21.0 ms |
+
+**Deletes are grouped when they are issued together, not when each waits for the one
+before.** A delete is a journaled write, so deletes that are in flight together are
+committed together, as writes are; a loop that awaits each one before the next never gives
+the group a second member. 200 deletes of 1 KB files, the same run
+(`tool/bench_batching.dart`): one after another 385 to 530 ms; all at once 48 to 54 ms; a
+window of 8 at a time 160 to 220 ms; 32 at a time 79 to 277 ms. The cost of a group is
+mostly its commit (about 8 ms), so the fewer groups the better: whoever removes many
+objects should start them together (in chunks of a few hundred, to bound what is in
+flight), not in a window of a few.
 
 **The settles of a burst are grouped the same way** (edge case E40). Every file operation
 runs through one queue, one at a time (a settle, a delete's file, the checks for a file

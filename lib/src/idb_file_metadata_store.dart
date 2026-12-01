@@ -864,6 +864,12 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
     return [for (final row in found.sublist(from, to)) _toInfo(row)];
   }
 
+  /// Notes that [key] was used at [at]: its last use moves forward and its count goes up, at
+  /// most once a use window for a key. The notes that arrive while one is being committed
+  /// go together in one transaction ([_uses]), so a screen of images read for the first
+  /// time costs one commit, not one for each, and a read made meanwhile does not wait for
+  /// a queue of them. A use that cannot be written is reported and never thrown: a use is
+  /// best effort.
   @override
   Future<void> noteUse(String partition, String key, DateTime at) async {
     try {
@@ -875,24 +881,42 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
         final cutoff = _now().subtract(_useWindow);
         _lastNoted.removeWhere((_, noted) => noted.isBefore(cutoff));
       }
-      final txn = _database.transaction(recordsStore, idbModeReadWrite);
-      final records = txn.objectStore(recordsStore);
-      final raw = await records.getObject([partition, key]);
-      if (raw != null) {
-        final record = Map<String, Object?>.of(_asMap(raw));
-        final used = at.toUtc().microsecondsSinceEpoch;
-        final before = record['lastAccessed'] as int?;
-        _setUse(
-          record,
-          before != null && before > used ? before : used,
-          (record['accessCount']! as int) + 1,
-        );
-        await records.put(record);
-      }
-      await txn.completed;
+      await _uses.add((partition, key, at));
     } catch (error, stackTrace) {
       _onError?.call(error, stackTrace);
     }
+  }
+
+  /// Group commit for the notes of use, as for the writes ([_writes]): a note alone is
+  /// committed at once, and the ones that arrive meanwhile share the next transaction.
+  /// One that cannot be committed does not take the others down: each is then committed
+  /// alone, so only it is reported.
+  late final Grouped<(String, String, DateTime), void> _uses = Grouped(
+    _commitUses,
+    eachAloneOnFailure: true,
+  );
+
+  /// Records [group]'s uses in one transaction, in order: a key noted twice in one group
+  /// (a use window of nothing) is counted twice, each after the one before. A key with no
+  /// record is skipped.
+  Future<List<void>> _commitUses(List<(String, String, DateTime)> group) async {
+    final txn = _database.transaction(recordsStore, idbModeReadWrite);
+    final records = txn.objectStore(recordsStore);
+    for (final (partition, key, at) in group) {
+      final raw = await records.getObject([partition, key]);
+      if (raw == null) continue;
+      final record = Map<String, Object?>.of(_asMap(raw));
+      final used = at.toUtc().microsecondsSinceEpoch;
+      final before = record['lastAccessed'] as int?;
+      _setUse(
+        record,
+        before != null && before > used ? before : used,
+        (record['accessCount']! as int) + 1,
+      );
+      await records.put(record);
+    }
+    await txn.completed;
+    return List<void>.filled(group.length, null);
   }
 
   /// How many records a repair writes in one transaction. Whoever else wants the
