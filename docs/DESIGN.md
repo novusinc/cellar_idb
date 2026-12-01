@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-11-30 (the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-11-30 (what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -358,9 +358,10 @@ The journal covers every change the cache makes. It cannot see changes made from
     It is the repair of section 6, with its exact rules, its cursor in the database and its
     listing in key order, so a sweep finds every difference there is, not a sample. **Its
     cost is a listing of every file, however recently the last sweep ran** (the listing is
-    what costs, and it is the same whether anything changed or not): measured on a Mac, 7.4
-    s for 50,000 files laid out a folder a file (`i<fileId>/<md5>`, 50,001 folders read),
-    and 1.5 to 2.7 s for the same files in one folder.
+    what costs, and it is the same whether anything changed or not): measured on a Mac for
+    50,000 files, 5.6 s laid out a folder a file (`i<fileId>/<md5>`, 50,001 folders read)
+    and 0.9 s in one folder (`i<fileId>.<md5>`) (`tool/bench_key_layout.dart`; the table
+    in section 6, *What the key layout costs*).
 
   The open looks too, because the OS clears caches while the application is closed, and
   the lifecycle's first timed pass comes an hour after the open, which a short session
@@ -525,7 +526,7 @@ Measured over 50,000 real files of 1 KiB, SQLite on this Mac, with nothing else 
 | | The repair | Listing the files, within it |
 | --- | --- | --- |
 | A lost database: every record made | 12.1 s | 2.0 to 2.5 s |
-| A partition in sync: nothing to change | 3.0 s | 2.0 to 2.5 s; the database's part is 0.22 s |
+| A partition in sync: nothing to change | 3.0 s | 2.0 to 2.5 s; the database's part is 0.2 to 0.3 s |
 | 1%, 10%, 50% of the records missing: records made (the database's part) | 0.40 s, 1.38 s, 5.97 s | |
 | 1%, 10%, 50% of the files gone: records dropped | 0.53 s, 1.32 s, 4.65 s | |
 | 1%, 10%, 50% of the sizes changed: records corrected | 0.57 s, 2.04 s, 7.81 s | |
@@ -547,8 +548,8 @@ them, a repair of 0.3 to 3 s here.
 **Energy.** A repair after a loss is the figures above, once per loss; a pause between
 pages (`repairPause`) spreads it and does not reduce it. Pages smaller than 50 would cost
 more, since each is a flush of the disk. The sweep is a partition in sync walked at every
-open (7.4 s for 50,000 objects a folder each here, nearly all of it the listing), in the
-background; `checkOnOpen: false` leaves it to the timed passes, a day apart.
+open (5.6 s for 50,000 objects a folder each here, 0.9 s in one folder; nearly all of it the
+listing), in the background; `checkOnOpen: false` leaves it to the timed passes, a day apart.
 
 ### Why a page is 50 writes
 
@@ -594,6 +595,55 @@ compares without making anything (PR #36): 37 MB at the peak, the names and the 
 high-water mark from 50,000 folders read, which the VM collects as it goes. (The first
 figure given here, 14 MB, came from `tool/bench_listing_memory.dart`'s imitation of the
 walk, not from the walk.) The keys stay unsharded (the owner's decision, 2026-11-29).
+
+### What the key layout costs
+
+The application chooses its keys. `tool/bench_key_layout.dart` compares the two it
+considered, a folder a file (`i<id>/<hash>`) and one name a file (`i<id>.<hash>`), through a
+`ComposedBackend` on SQLite and real files: on a Mac, files of 1 KiB, the OS's cache warm.
+Each cell is a folder a file, then one name. Milliseconds are medians of 50 to 300
+operations; at 5,000 files a cell is the range over four runs, at the others one run.
+
+| Files in the partition | 5,000 | 20,000 | 50,000 |
+| --- | --- | --- | --- |
+| The sweep at an open, a partition in sync | 0.5 to 0.7 s / 0.09 to 0.11 s | 2.0 s / 0.34 s | 5.6 s / 0.9 s |
+| The walk in key order alone (`listInOrder`) | 0.4 to 0.8 s / 0.06 to 0.15 s | 1.8 to 2.8 s / 0.26 to 0.31 s | 5.7 to 6.1 s / 0.6 s |
+| The same, resumed after the first 90% | 0.05 to 0.07 s / 0.02 to 0.11 s | 0.2 s / 0.07 to 0.11 s | 0.7 to 1.0 s / 0.2 s |
+| The first open, no database: every record made | 2.0 to 2.8 s / 0.9 to 1.4 s | 6.9 s / 3.7 s | 16.8 s / 9.3 s |
+| A write of a new id | 5.3 to 6.4 ms / 3.9 to 5.5 ms | 5.4 ms / 4.7 ms | 6.4 ms / 4.7 ms |
+| A write of a changed hash, with the listing of the id's entries and the delete of the old | 7.2 to 8.2 ms / 6.6 to 8.9 ms | 7.2 ms / 7.1 ms | 7.4 ms / 8.0 ms |
+| A look at an entry (`head`), a listing of one id's entries | 0.1 ms / 0.1 ms | 0.1 ms / 0.1 ms | 0.1 ms / 0.1 ms |
+| A delete | 1.2 to 1.9 ms / 1.1 to 1.7 ms | 1.2 ms / 1.4 ms | 1.3 ms / 1.4 ms |
+| A remove of an id: list its entries, delete each | 1.6 to 1.9 ms / 1.3 to 1.8 ms | 1.3 ms / 1.5 ms | 3.0 ms / 1.3 ms |
+| `deletePrefix` of an id: its folder, or the names that begin `i<id>.` | 2.4 to 2.9 ms / 8.2 to 10.8 ms | 5.7 ms / 32 ms | 12 ms / 76 ms |
+
+- **The walk, and so the sweep and the first open, is about ten times faster with one name
+  a file** at 50,000 files: a folder a file reads 50,001 folders, one name reads one.
+- **A write of a new id is 0.7 to 2.4 ms faster** (in each of the six runs): a new folder is
+  made, and its parent flushed, before the file is promoted into it.
+- **Everything the database answers is the same**: the look, the listing of one id's
+  entries (a range of the primary key, 0.1 ms at every size and in both layouts), the
+  delete, and the tidy-up after a changed hash. The folder buys nothing there.
+- **A remove of an id costs one delete**, 1.3 to 1.9 ms, at every size and in both layouts
+  (the listing of its entries is a range of keys, 0.1 ms): each delete is a transaction
+  that is flushed to the disk. One run of a folder a file at 50,000 had 3.0 ms.
+- **`deletePrefix` takes a whole folder.** With a prefix that ends in `/` the files under
+  it go at once and the folder goes with them (100 calls took the folders from 5,101 to
+  5,001), so it also tidies what a delete leaves. A prefix that does not end in `/`
+  (`i<id>.`) is a scan of the partition's folder for the names that begin with it, which
+  grows with the partition: 8 to 11 ms at 5,000 files, 76 ms at 50,000. With one name a
+  file, remove an id by listing its entries and deleting each.
+- **A delete leaves its folder.** `delete` removes a file, not the folder it was in, so a
+  partition keyed a folder a file collects an empty folder for every file ever deleted or
+  evicted (5,101 folders before 100 deletes and 5,101 after), and every walk reads them. A
+  flat partition has none. How fast this grows over a long run was not measured.
+- **Not measured:** a phone, Windows, ext4 or f2fs (where a folder takes at least a block;
+  `du` shows no difference on this Mac), a cold cache (a start after a reboot reads the files
+  from the disk).
+- **The walk in a folder-a-file partition is slower than `DataStore.list`**, which the repair
+  used before `listInOrder` (about 2.5 s for 50,000 files in `bench_repair_cost`, whose
+  tables above list with `list`): `listInOrder` reads one folder at a time so as to hold
+  less. In one folder it takes 0.6 s.
 
 ## 7. The snapshot
 
@@ -666,7 +716,7 @@ was not measured, and neither was Windows or Linux.
 | A repair of 50,000 files with no records, nothing else running | 12.1 s, of which 2 to 2.5 s listing the files |
 | A repair of 50,000 / 100,000 / 500,000 files with no records, the database in use meanwhile | 15 s / 28 s / 166 s, in the background |
 | A lookup made during that repair | p50 12 to 15 ms, p95 17 to 22 ms |
-| A repair of 50,000 files with nothing to change | 3.0 s, of which 0.22 s the database |
+| A repair of 50,000 files with nothing to change | 3.0 s, of which 0.2 to 0.3 s the database |
 | Listing 20,000 / 50,000 real files | 0.9 s / 2.0 to 2.5 s |
 | In Chrome, on real IndexedDB: the next five to evict at 1,000,000 records | 0.2 ms |
 
@@ -714,10 +764,12 @@ to measure first.
 - **The partition's folder's names are in memory during a walk** (section 6): 50,000 names
   grow the process by 13 MB, and the walk peaks at about 37 MB with what it reads on the
   way. The keys stay unsharded (the owner's decision).
-- **A folder a file makes the sweep slow.** The application's keys (`i<fileId>/<md5>`) put
-  each file in a folder of its own, so a sweep reads 50,001 folders for 50,000 files: 7.4
-  s here, against 1.5 to 2.7 s for the same files in one folder (`i<fileId>.<md5>`). The
-  key layout is the application's.
+- **A folder a file makes the sweep slow, and leaves folders behind.** Keys such as
+  `i<fileId>/<md5>` put each file in a folder of its own, so a sweep reads 50,001 folders for
+  50,000 files: 5.6 s here, against 0.9 s for the same files in one folder
+  (`i<fileId>.<md5>`), and `delete` removes a file and not its folder (section 6, *What the
+  key layout costs*). The key layout is the application's; the one this was built for uses
+  one name a file.
 - **Two backends over one store** (two tabs) need the caller to serialize operations on one
   key. The app this was built for does, with Web Locks.
 - **The checksum does not see everything** (section 3): `readRange` and `materialize` are
@@ -830,10 +882,10 @@ failed its check, or to finish one that was cut short.
 **Why a whole sweep at every open?**
 The owner's decision (2026-11-29): a few pages at each open could take many sessions to
 get through a large partition, so a file removed from outside could go unnoticed for a
-long time. The cost is a listing of every file at each open, in the background (7.4 s for
-50,000 here, a folder a file; several times that on a phone): the listing is the same
-whether anything changed or not, so sweeping often does not make a sweep shorter. The
-database's part is small (0.22 s for 50,000 records in sync).
+long time. The cost is a listing of every file at each open, in the background (for 50,000
+files on a Mac: 5.6 s a folder a file, 0.9 s one name a file; not measured on a phone): the
+listing is the same whether anything changed or not, so sweeping often does not make a sweep
+shorter. The database's part is small (0.2 to 0.3 s for 50,000 records in sync).
 
 **Which differences does a repair put right?**
 A file with no record (it is given one), a record with no file (it is dropped), and a record
