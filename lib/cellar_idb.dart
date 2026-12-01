@@ -3,7 +3,8 @@
 /// devices), with the bytes in a `DataStore`.
 library;
 
-export 'src/composed_backend.dart' show ComposedBackend, StagedBytesLost;
+export 'src/composed_backend.dart'
+    show ComposedBackend, LegacySidecarsFound, StagedBytesLost;
 export 'src/idb_file_metadata_store.dart' show IdbFileMetadataStore;
 export 'src/journal.dart'
     show JournalEntry, JournaledMetadataStore, OwedOperation, RepairState;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cellar/cellar.dart' show EvictionOrder, validateKey;
@@ -108,8 +109,9 @@ class ComposedBackend
   /// before it returns (a purge of a cache folder takes those first), and then sweeps
   /// the whole partition in the background ([checked]), with [repairPause] between its
   /// pages: the backend is used meanwhile, and nothing waits for it. Its cost is a
-  /// listing of every file, however recently the last sweep ran: measured on a Mac, about
-  /// 1.5 s for 10,000 files laid out a folder a file. A timed pass ([reconcile]) takes up
+  /// listing of every file, however recently the last sweep ran: measured on a Mac for 50,000
+  /// files, 5.6 s laid out a folder a file and 0.9 s one name a file
+  /// (`tool/bench_key_layout.dart`). A timed pass ([reconcile]) takes up
   /// a sweep the application closed in the middle of, and begins one when the last
   /// finished more than [sweepEvery] ago, for an application left open for days.
   ///
@@ -189,6 +191,12 @@ class ComposedBackend
   bool _recoveryPending = false;
   Future<RepairReport?>? _repairing;
 
+  /// The sidecars of `FileSystemBackend` the repairs have listed, and the first of them
+  /// (edge case E41, `docs/DESIGN.md` section 12). Told of once, when a listing ends.
+  int _sidecars = 0;
+  String? _sidecarExample;
+  bool _sidecarsReported = false;
+
   /// Completes when the repair, or the sweep, that is running here has finished, with
   /// what it did; at once, with null, when none is running here. One that fails, is
   /// stopped by [dispose], or is run by another tab or process, completes with null,
@@ -239,13 +247,14 @@ class ComposedBackend
                 partition,
                 // Listed when the store asks, from where the repair stopped: after the
                 // repair it is for was marked (edge case E14), and only what is left.
-                (after) => _data.listInOrder(after: after),
+                _listNoticingSidecars,
                 pause: _repairPause,
                 stop: () => isDisposed,
                 onDamaged: (key, note) =>
                     settling.add(_settleDamaged(key, note)),
               );
               await Future.wait(settling);
+              _reportSidecars();
               return true;
             },
           );
@@ -267,6 +276,56 @@ class ComposedBackend
         _repairing = null;
       }
     }();
+  }
+
+  /// The files in the order of the keys, as the repair asks, looking at each one that
+  /// could be a sidecar of `FileSystemBackend` as it passes (edge case E41).
+  Stream<DataEntry> _listNoticingSidecars(String? after) async* {
+    await for (final entry in _data.listInOrder(after: after)) {
+      if (entry.key.endsWith(_sidecarSuffix)) await _noticeSidecar(entry);
+      yield entry;
+    }
+  }
+
+  static const String _sidecarSuffix = '.meta.json';
+
+  /// Counts [entry] when it is a sidecar: a small file named for an object beside it, whose
+  /// JSON records that object's size and modification time, as `FileSystemBackend` writes
+  /// them. A key that only ends in `.meta.json` (it is a valid key of this backend) is not.
+  Future<void> _noticeSidecar(DataEntry entry) async {
+    if (entry.size > 64 * 1024) return;
+    final body = entry.key.substring(
+      0,
+      entry.key.length - _sidecarSuffix.length,
+    );
+    try {
+      if (body.isEmpty || !await _data.exists(body)) return;
+      final json = jsonDecode(utf8.decode(await _data.read(entry.key)));
+      if (json is! Map ||
+          json['size'] is! int ||
+          json['bodyModified'] is! int) {
+        return;
+      }
+    } on Object {
+      return; // not JSON, or gone since the listing: not a sidecar
+    }
+    _sidecars++;
+    _sidecarExample ??= entry.key;
+  }
+
+  /// Says, once, that the files listed held sidecars of `FileSystemBackend`.
+  void _reportSidecars() {
+    final example = _sidecarExample;
+    if (_sidecarsReported || example == null) return;
+    _sidecarsReported = true;
+    _onError?.call(
+      LegacySidecarsFound(
+        partition: partition,
+        count: _sidecars,
+        example: example,
+      ),
+      StackTrace.current,
+    );
   }
 
   /// A repair dropped the record of [key] as damaged (its file's size is not the one
@@ -1387,6 +1446,44 @@ class _Settled {
 
   final String? staged;
   final bool moved;
+}
+
+/// What `onError` is told when the data of a partition holds the sidecars that cellar's
+/// `FileSystemBackend` writes beside its objects (edge case E41, `docs/DESIGN.md` section
+/// 12): the directory was written by that backend, and is being opened with this one.
+///
+/// This backend reads none of what a sidecar holds (the content type, the caller's
+/// metadata, the use of the object), so what it makes of the directory is the files
+/// alone: every object gets a record from its size and time, and **each sidecar is taken
+/// for an object of its own**: it is listed and counted. Nothing is deleted, and nothing is
+/// skipped. To keep the metadata, read the directory through `FileSystemBackend` and write
+/// it through this backend; or start in a new directory.
+class LegacySidecarsFound implements Exception {
+  /// [count] sidecars were found in [partition]'s data, the first of them [example].
+  const LegacySidecarsFound({
+    required this.partition,
+    required this.count,
+    required this.example,
+  });
+
+  /// The partition whose data it is.
+  final String partition;
+
+  /// How many sidecars were found.
+  final int count;
+
+  /// The key of the first, in the order of the keys.
+  final String example;
+
+  @override
+  String toString() =>
+      'LegacySidecarsFound: the data of partition "$partition" holds $count '
+      '.meta.json files that look written by cellar\'s FileSystemBackend, such as '
+      '$example, which keeps an object\'s content type and metadata in them. This '
+      'backend reads none of that: it takes each of those files for an object of its '
+      'own, and the content types and metadata are lost. Nothing was deleted. Read the '
+      'directory through FileSystemBackend and write it through this backend, or use a '
+      'new directory.';
 }
 
 /// The cause of the [WriteError] of a write whose staged bytes were removed before they
