@@ -6,6 +6,7 @@ import 'package:cellar_idb/cellar_idb.dart';
 import 'package:idb_shim/idb_shim.dart';
 import 'package:test/test.dart';
 
+import 'counting_idb.dart';
 import 'engines.dart';
 
 /// The base of every time in these tests, so that a time is readable.
@@ -438,6 +439,91 @@ void runStoreBattery(Engine engine) {
           '${at(100).microsecondsSinceEpoch}',
         );
       });
+
+      test(
+        'the uses of keys noted together are committed together, not one transaction for each',
+        () async {
+          final counting = CountingIdbFactory(factory);
+          final counted = await IdbFileMetadataStore.open(
+            counting,
+            'counted.db',
+          );
+          try {
+            for (var i = 0; i < 20; i++) {
+              await counted.commit('files', info('k$i'));
+            }
+            counting.reset();
+
+            await Future.wait([
+              for (var i = 0; i < 20; i++)
+                counted.noteUse('files', 'k$i', at(10)),
+            ]);
+
+            for (var i = 0; i < 20; i++) {
+              final got = (await counted.get('files', 'k$i'))!;
+              expect(got.metadata['cellar.accessCount'], '1', reason: 'k$i');
+              expect(
+                got.metadata['cellar.accessedAt'],
+                '${at(10).microsecondsSinceEpoch}',
+              );
+            }
+            // The first goes at once, the nineteen that arrived meanwhile after it.
+            expect(counting.writes, lessThanOrEqualTo(2));
+          } finally {
+            await counted.close();
+          }
+        },
+      );
+
+      test(
+        'a key noted twice in one group is counted twice, one after the other',
+        () async {
+          final windowless = await IdbFileMetadataStore.open(
+            factory,
+            'windowless.db',
+            useWindow: Duration.zero,
+          );
+          try {
+            await windowless.commit('files', info('a'));
+            await windowless.commit('files', info('b'));
+            await Future.wait([
+              windowless.noteUse('files', 'a', at(5)),
+              windowless.noteUse('files', 'b', at(10)),
+              windowless.noteUse('files', 'b', at(20)),
+            ]);
+            final got = (await windowless.get('files', 'b'))!;
+            expect(got.metadata['cellar.accessCount'], '2');
+            expect(
+              got.metadata['cellar.accessedAt'],
+              '${at(20).microsecondsSinceEpoch}',
+            );
+          } finally {
+            await windowless.close();
+          }
+        },
+      );
+
+      test(
+        'a key with no record in a group does not stop the others being noted',
+        () async {
+          await store.commit('files', info('a'));
+          await store.commit('files', info('c'));
+          await Future.wait([
+            store.noteUse('files', 'a', at(10)),
+            store.noteUse('files', 'gone', at(10)),
+            store.noteUse('files', 'c', at(10)),
+          ]);
+          expect(
+            (await store.get('files', 'a'))!.metadata['cellar.accessCount'],
+            '1',
+          );
+          expect(
+            (await store.get('files', 'c'))!.metadata['cellar.accessCount'],
+            '1',
+          );
+          expect(errors, isEmpty);
+        },
+      );
 
       test('a use of a key with no record is ignored', () async {
         await store.noteUse('files', 'nope', at(1));
