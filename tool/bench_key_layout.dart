@@ -69,8 +69,8 @@ Future<int> countFolders(String path) async {
 
 Future<void> main(List<String> args) async {
   final n = int.parse(args[0]);
-  if (n < 1000) {
-    stderr.writeln('use at least 1000 entries');
+  if (n < 2000) {
+    stderr.writeln('use at least 2000 entries');
     exit(2);
   }
   sqfliteFfiInit();
@@ -189,19 +189,49 @@ Future<void> main(List<String> args) async {
       });
       stdout.writeln('list one id\'s entries       ${stats(prefix)}');
 
+      String prefixOf(int id) => 'i${idOf(id)}${flat ? '.' : '/'}';
       final foldersBefore = flat ? 0 : await countFolders(data);
       final delete = await timed(
         100,
         (i) => backend.delete(key(n ~/ 2 + 200 + i, n ~/ 2 + 200 + i)),
       );
       stdout.writeln('delete                       ${stats(delete)}');
+      final foldersAfterDeletes = flat ? 0 : await countFolders(data);
+
+      // The application's `remove(id)`: list the id's entries and delete each one.
+      final remove = await timed(100, (i) async {
+        final id = n ~/ 2 + 400 + i;
+        final found = await backend.list(prefixOf(id));
+        if (found.length != 1) throw StateError('found ${found.length}');
+        for (final info in found) {
+          await backend.delete(info.key);
+        }
+      });
+      stdout.writeln('remove an id (list, delete) ${stats(remove)}');
+      final foldersAfterRemoves = flat ? 0 : await countFolders(data);
+
+      // A whole prefix in one call: the folder of a folder-a-file key, or the entries
+      // that begin `i<id>.`.
+      final wipe = await timed(
+        100,
+        (i) => backend.deletePrefix(prefixOf(n ~/ 2 + 600 + i)),
+      );
+      stdout.writeln('deletePrefix of an id        ${stats(wipe)}');
+      for (var i = 0; i < 100; i++) {
+        final id = n ~/ 2 + 600 + i;
+        if ((await backend.list(prefixOf(id))).isNotEmpty) {
+          throw StateError('deletePrefix left entries under ${prefixOf(id)}');
+        }
+      }
+      final foldersAfterWipes = flat ? 0 : await countFolders(data);
       await backend.dispose();
       await store.close();
       if (!flat) {
-        final foldersAfter = await countFolders(data);
         stdout.writeln(
-          'folders: $foldersBefore before the deletes, $foldersAfter after '
-          '(a delete leaves its folder)',
+          'folders: $foldersBefore before; $foldersAfterDeletes after 100 deletes; '
+          '$foldersAfterRemoves after 100 removes; $foldersAfterWipes after 100 '
+          'deletePrefix (a delete leaves its folder, a deletePrefix of the folder '
+          'takes it)',
         );
       }
       final du = await Process.run('du', ['-sk', data]);

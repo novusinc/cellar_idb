@@ -614,6 +614,8 @@ operations; at 5,000 files a cell is the range over four runs, at the others one
 | A write of a changed hash, with the listing of the id's entries and the delete of the old | 7.2 to 8.2 ms / 6.6 to 8.9 ms | 7.2 ms / 7.1 ms | 7.4 ms / 8.0 ms |
 | A look at an entry (`head`), a listing of one id's entries | 0.1 ms / 0.1 ms | 0.1 ms / 0.1 ms | 0.1 ms / 0.1 ms |
 | A delete | 1.2 to 1.9 ms / 1.1 to 1.7 ms | 1.2 ms / 1.4 ms | 1.3 ms / 1.4 ms |
+| A remove of an id: list its entries, delete each | 1.6 to 1.9 ms / 1.3 to 1.8 ms | 1.3 ms / 1.5 ms | 3.0 ms / 1.3 ms |
+| `deletePrefix` of an id: its folder, or the names that begin `i<id>.` | 2.4 to 2.9 ms / 8.2 to 10.8 ms | 5.7 ms / 32 ms | 12 ms / 76 ms |
 
 - **The walk, and so the sweep and the first open, is about ten times faster with one name
   a file** at 50,000 files: a folder a file reads 50,001 folders, one name reads one.
@@ -622,6 +624,15 @@ operations; at 5,000 files a cell is the range over four runs, at the others one
 - **Everything the database answers is the same**: the look, the listing of one id's
   entries (a range of the primary key, 0.1 ms at every size and in both layouts), the
   delete, and the tidy-up after a changed hash. The folder buys nothing there.
+- **A remove of an id costs one delete**, 1.3 to 1.9 ms, at every size and in both layouts
+  (the listing of its entries is a range of keys, 0.1 ms): each delete is a transaction
+  that is flushed to the disk. One run of a folder a file at 50,000 had 3.0 ms.
+- **`deletePrefix` takes a whole folder.** With a prefix that ends in `/` the files under
+  it go at once and the folder goes with them (100 calls took the folders from 5,101 to
+  5,001), so it also tidies what a delete leaves. A prefix that does not end in `/`
+  (`i<id>.`) is a scan of the partition's folder for the names that begin with it, which
+  grows with the partition: 8 to 11 ms at 5,000 files, 76 ms at 50,000. With one name a
+  file, remove an id by listing its entries and deleting each.
 - **A delete leaves its folder.** `delete` removes a file, not the folder it was in, so a
   partition keyed a folder a file collects an empty folder for every file ever deleted or
   evicted (5,101 folders before 100 deletes and 5,101 after), and every walk reads them. A
