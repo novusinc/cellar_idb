@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:cellar/cellar.dart';
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/cellar_idb.dart';
-import 'package:cellar_idb/src/checksum.dart';
 import 'package:idb_shim/idb_shim.dart';
 import 'package:test/test.dart';
 
@@ -1728,6 +1727,160 @@ void runBackendBattery(
       },
       skip: outside == null ? 'a browser has no paths to import' : false,
     );
+
+    group('an import given its CRC-32', () {
+      WriteOptions given(Uint8List content) =>
+          WriteOptions(metadata: {crc32MetadataKey: '${Checksum.of(content)}'});
+      final skip = outside == null ? 'a browser has no paths to import' : false;
+
+      test(
+        'keeps it in the record, and the first whole read of the session checks it',
+        () async {
+          final content = bytes(100, 1);
+          await backend.importFile(
+            'k',
+            await outside!.create(content),
+            options: given(content),
+          );
+          expect(
+            (await metadata.entry('files', 'k'))!.checksum,
+            Checksum.of(content),
+          );
+
+          expect(await backend.read('k'), content);
+        },
+        skip: skip,
+      );
+
+      test(
+        'a file that is not the bytes it was given the sum of fails that first read, in the '
+        'session of the import, and its object goes',
+        () async {
+          // The backend did not sum these bytes, so nothing about them is taken on trust.
+          final content = bytes(100, 1);
+          await backend.importFile(
+            'k',
+            await outside!.create(content),
+            options: given(content),
+          );
+          await data.inner.write('k', bytes(100, 2));
+
+          await expectLater(
+            backend.read('k'),
+            throwsA(isA<CorruptedFileError>()),
+          );
+          expect(await backend.head('k'), isNull);
+          expect(await data.exists('k'), isFalse);
+          expect(lost, ['k']);
+          expect(await metadata.totalBytes(partition: 'files'), 0);
+        },
+        skip: skip,
+      );
+
+      test(
+        'a moved-in file is checked the same way, in a later session',
+        () async {
+          final content = bytes(100, 1);
+          await backend.importFile(
+            'k',
+            await outside!.create(content),
+            move: true,
+            options: given(content),
+          );
+          await data.inner.write('k', Uint8List.sublistView(content, 0, 60));
+          await nextSession();
+
+          await expectLater(
+            backend.read('k').then((_) {}),
+            throwsA(isA<CorruptedFileError>()),
+          );
+        },
+        skip: skip,
+      );
+
+      test(
+        'is never kept as metadata: not after an import, a write, a copy, an update or a patch',
+        () async {
+          final content = bytes(100, 1);
+          final key = {crc32MetadataKey: '${Checksum.of(content)}', 'a': '1'};
+          await backend.importFile(
+            'imported',
+            await outside!.create(content),
+            options: WriteOptions(metadata: key),
+          );
+          await backend.write('written', content, WriteOptions(metadata: key));
+          await backend.copy('imported', 'copied');
+          await backend.updateMetadata('written', metadata: key);
+          await backend.patchMetadata('copied', {
+            crc32MetadataKey: '7',
+            'b': '2',
+          });
+
+          for (final k in ['imported', 'written', 'copied']) {
+            expect(
+              (await backend.head(k))!.metadata.containsKey(crc32MetadataKey),
+              isFalse,
+              reason: k,
+            );
+          }
+          expect((await backend.head('imported'))!.metadata['a'], '1');
+        },
+        skip: skip,
+      );
+
+      test(
+        'is not what a write or a copy keeps: they sum their own bytes',
+        () async {
+          final content = bytes(100, 1);
+          await backend.write(
+            'w',
+            content,
+            WriteOptions(metadata: {crc32MetadataKey: '1'}),
+          );
+          await backend.importFile(
+            'i',
+            await outside!.create(content),
+            options: given(content),
+          );
+          await backend.copy('i', 'c');
+
+          for (final k in ['w', 'c']) {
+            expect(
+              (await metadata.entry('files', k))!.checksum,
+              Checksum.of(content),
+              reason: k,
+            );
+          }
+        },
+        skip: skip,
+      );
+
+      test(
+        'that is not a CRC-32 is refused before anything is staged',
+        () async {
+          final path = await outside!.create(bytes(10, 1));
+          for (final bad in ['x', '-1', '4294967296', '1.5', '']) {
+            await expectLater(
+              backend.importFile(
+                'k',
+                path,
+                options: WriteOptions(metadata: {crc32MetadataKey: bad}),
+              ),
+              throwsArgumentError,
+              reason: '"$bad"',
+            );
+          }
+          expect(await backend.head('k'), isNull);
+          expect(await data.listStaged(), isEmpty);
+          expect(
+            await outside.exists(path),
+            isTrue,
+            reason: 'the file was not touched',
+          );
+        },
+        skip: skip,
+      );
+    });
 
     test(
       'a read that disagrees with a checksum another tab has replaced is not taken for damage',

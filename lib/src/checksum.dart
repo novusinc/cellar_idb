@@ -1,5 +1,15 @@
 import 'dart:typed_data';
 
+/// The metadata key under which a caller of `ComposedBackend.importFile` gives the CRC-32 of the
+/// bytes it is importing, as a whole number in decimal (0 to 4294967295). The bytes of an import do
+/// not pass through the backend (a move is a rename), so it cannot sum them as it does a write; a
+/// caller that has read them already (to hash them, say) can give the sum, and the record keeps it
+/// as it keeps one it made. **It is not trusted:** this backend has not summed those bytes, so the
+/// first whole read of the object in a session checks them against it, as it checks any other,
+/// and an object that disagrees goes. A value that is wrong is the caller's fault and costs the
+/// object. The key is never kept as metadata, and means nothing to any call but an import.
+const String crc32MetadataKey = 'cellar_idb.crc32';
+
 /// The CRC-32 of an object's bytes (IEEE 802.3, the one zip, gzip and zlib use), kept in
 /// its record so that a whole read finds bytes that are not the ones written: a file
 /// torn by a power cut, or changed from outside to other bytes of the same size, which
