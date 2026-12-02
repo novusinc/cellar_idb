@@ -598,6 +598,92 @@ void runBackendBattery(
       await backend.patchMetadata('k', {'a': null, 'c': '3'});
       expect((await backend.head('k'))!.metadata, {'b': '2', 'c': '3'});
     });
+
+    group('withMd5', () {
+      Future<List<String>> keysWith(String md5) async => [
+        for (final info in await backend.withMd5(md5)) info.key,
+      ];
+
+      test(
+        'finds the objects written with that digest, whichever way they were made, and no other',
+        () async {
+          await backend.write(
+            'a',
+            bytes(10),
+            const WriteOptions(metadata: {md5MetadataKey: 'AAA'}),
+          );
+          await backend.write(
+            'b',
+            bytes(10),
+            const WriteOptions(metadata: {md5MetadataKey: 'BBB'}),
+          );
+          await backend.write('none', bytes(10));
+          await backend.copy('a', 'copy');
+          await backend.writeStream(
+            'streamed',
+            Stream.value(bytes(10)),
+            const WriteOptions(metadata: {md5MetadataKey: 'AAA'}),
+          );
+
+          expect(await keysWith('AAA'), ['a', 'copy', 'streamed']);
+          expect(await keysWith('BBB'), ['b']);
+          expect(await keysWith('ZZZ'), isEmpty);
+          final found = (await backend.withMd5('BBB')).single;
+          expect(found.metadata[md5MetadataKey], 'BBB');
+          expect(found.size, 10);
+        },
+      );
+
+      test(
+        'follows what changes the metadata, a delete and a rewrite',
+        () async {
+          await backend.write(
+            'k',
+            bytes(10),
+            const WriteOptions(metadata: {md5MetadataKey: 'AAA'}),
+          );
+          expect(await keysWith('AAA'), ['k']);
+
+          await backend.patchMetadata('k', {md5MetadataKey: 'BBB'});
+          expect(await keysWith('AAA'), isEmpty);
+          expect(await keysWith('BBB'), ['k']);
+
+          await backend.updateMetadata('k', metadata: {md5MetadataKey: 'CCC'});
+          expect(await keysWith('BBB'), isEmpty);
+          expect(await keysWith('CCC'), ['k']);
+
+          await backend.write(
+            'k',
+            bytes(11),
+            const WriteOptions(metadata: {md5MetadataKey: 'DDD'}),
+          );
+          expect(await keysWith('CCC'), isEmpty);
+          expect(await keysWith('DDD'), ['k']);
+
+          await backend.patchMetadata('k', {md5MetadataKey: null});
+          expect(await keysWith('DDD'), isEmpty);
+
+          await backend.patchMetadata('k', {md5MetadataKey: 'EEE'});
+          await backend.delete('k');
+          expect(await keysWith('EEE'), isEmpty);
+        },
+      );
+
+      test(
+        'a prefix delete takes the objects under it out of the index',
+        () async {
+          for (final key in ['x/1', 'x/2', 'y/1']) {
+            await backend.write(
+              key,
+              bytes(10),
+              const WriteOptions(metadata: {md5MetadataKey: 'AAA'}),
+            );
+          }
+          await backend.deletePrefix('x/');
+          expect(await keysWith('AAA'), ['y/1']);
+        },
+      );
+    });
   });
 
   group('a read notes a use', () {

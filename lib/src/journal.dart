@@ -106,6 +106,11 @@ abstract interface class JournaledMetadataStore implements FileMetadataStore {
   /// The record of [key] in [partition] and the staged object it names, or null.
   Future<JournalEntry?> entry(String partition, String key);
 
+  /// The records of [partition] whose metadata holds [md5] under `md5MetadataKey`, by key,
+  /// answered from an index: no record is read to find them and no file is. A record with
+  /// no such metadata is not found.
+  Future<List<ObjectInfo>> withMd5(String partition, String md5);
+
   /// Removes the record of [key] in [partition] if it is still the one [seen] (the same
   /// staged object, size and time), in one transaction, and takes its size off the
   /// total. Returns whether it did. For a record judged lost (its file gone): a write

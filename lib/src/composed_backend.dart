@@ -1158,6 +1158,16 @@ class ComposedBackend
     return _metadata.list(partition, prefix);
   }
 
+  /// The objects whose metadata says that the MD5 of their bytes is [md5] (base64 of the raw
+  /// digest, written under `md5MetadataKey`), by key. Answered from an index of the records:
+  /// no record is scanned and no file is read, so it costs the same however many objects the
+  /// partition holds. The digest is the writer's: it is neither computed nor checked here,
+  /// and an object written without it is not found.
+  Future<List<ObjectInfo>> withMd5(String md5) {
+    checkNotDisposed();
+    return _metadata.withMd5(partition, md5);
+  }
+
   @override
   Future<void> updateMetadata(
     String key, {

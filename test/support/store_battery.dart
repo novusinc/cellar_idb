@@ -1683,7 +1683,163 @@ void runStoreBattery(Engine engine) {
       );
     });
 
+    group('withMd5', () {
+      ObjectInfo withDigest(String key, String? md5, {int written = 0}) => info(
+        key,
+        written: written,
+        metadata: {md5MetadataKey: ?md5, 'other': 'x'},
+      );
+
+      Future<List<String>> keysWith(String partition, String md5) async => [
+        for (final found in await store.withMd5(partition, md5)) found.key,
+      ];
+
+      test(
+        'finds the records of a partition that hold a digest, by key',
+        () async {
+          await store.commit('files', withDigest('d', 'AAA'));
+          await store.commit('files', withDigest('a', 'AAA'));
+          await store.commit('files', withDigest('b', 'BBB'));
+          await store.commit('files', withDigest('c', null));
+          await store.commit('other', withDigest('a', 'AAA'));
+
+          expect(await keysWith('files', 'AAA'), ['a', 'd']);
+          expect(await keysWith('files', 'BBB'), ['b']);
+          expect(await keysWith('files', 'ZZZ'), isEmpty);
+          expect(await keysWith('other', 'AAA'), ['a']);
+          expect(await keysWith('nowhere', 'AAA'), isEmpty);
+          final found = (await store.withMd5('files', 'BBB')).single;
+          expect(found.metadata, {md5MetadataKey: 'BBB', 'other': 'x'});
+        },
+      );
+
+      test(
+        'follows a commit over the key, a patch, a replacement and a removal',
+        () async {
+          await store.commit('files', withDigest('k', 'AAA'));
+
+          await store.commit('files', withDigest('k', 'BBB', written: 5));
+          expect(await keysWith('files', 'AAA'), isEmpty);
+          expect(await keysWith('files', 'BBB'), ['k']);
+
+          await store.patch('files', 'k', {md5MetadataKey: 'CCC'});
+          expect(await keysWith('files', 'BBB'), isEmpty);
+          expect(await keysWith('files', 'CCC'), ['k']);
+
+          await store.patch('files', 'k', {'other': 'y'});
+          expect(await keysWith('files', 'CCC'), ['k'], reason: 'another key');
+
+          await store.replaceMetadata(
+            'files',
+            'k',
+            metadata: {md5MetadataKey: 'DDD'},
+          );
+          expect(await keysWith('files', 'CCC'), isEmpty);
+          expect(await keysWith('files', 'DDD'), ['k']);
+
+          await store.replaceMetadata('files', 'k');
+          expect(await keysWith('files', 'DDD'), isEmpty);
+
+          await store.patch('files', 'k', {md5MetadataKey: 'EEE'});
+          await store.remove('files', 'k');
+          expect(await keysWith('files', 'EEE'), isEmpty);
+        },
+      );
+
+      test('a use of the record does not take it out', () async {
+        await store.commit('files', withDigest('k', 'AAA'));
+        await store.noteUse('files', 'k', at(10));
+        expect(await keysWith('files', 'AAA'), ['k']);
+      });
+    });
+
     group('upgrade', () {
+      test(
+        'a database made before the digest index gets it when it is opened, filled from the records it holds',
+        () async {
+          await store.close();
+          // Version 2's layout, as it was written: no `byMd5`.
+          final old = await factory.open(
+            'version2.db',
+            version: 2,
+            onUpgradeNeeded: (event) {
+              final database = event.database;
+              final records = database.createObjectStore(
+                IdbFileMetadataStore.recordsStore,
+                keyPath: ['partition', 'key'],
+              );
+              records.createIndex(IdbFileMetadataStore.byModified, [
+                'partition',
+                'lastModified',
+              ]);
+              records.createIndex(IdbFileMetadataStore.byUsed, [
+                'partition',
+                'lastUsed',
+              ]);
+              records.createIndex(IdbFileMetadataStore.byCount, [
+                'partition',
+                'accessCount',
+                'lastUsed',
+              ]);
+              records.createIndex(IdbFileMetadataStore.bySize, [
+                'partition',
+                'size',
+              ]);
+              database.createObjectStore(
+                IdbFileMetadataStore.totalsStore,
+                keyPath: 'partition',
+              );
+              database.createObjectStore(
+                IdbFileMetadataStore.operationsStore,
+                keyPath: 'id',
+                autoIncrement: true,
+              );
+              database.createObjectStore(
+                IdbFileMetadataStore.repairsStore,
+                keyPath: 'partition',
+              );
+              database.createObjectStore(
+                IdbFileMetadataStore.changedStore,
+                keyPath: ['partition', 'key'],
+              );
+            },
+          );
+          final txn = old.transaction(
+            IdbFileMetadataStore.recordsStore,
+            idbModeReadWrite,
+          );
+          final records = txn.objectStore(IdbFileMetadataStore.recordsStore);
+          for (final (key, metadata) in [
+            ('with', {md5MetadataKey: 'AAA'}),
+            ('without', <String, String>{}),
+          ]) {
+            await records.put({
+              'partition': 'files',
+              'key': key,
+              'size': 3,
+              'lastModified': 0,
+              'lastUsed': 0,
+              'accessCount': 0,
+              'metadata': metadata,
+            });
+          }
+          await txn.completed;
+          old.close();
+
+          store = await IdbFileMetadataStore.open(factory, 'version2.db');
+
+          expect(
+            [for (final f in await store.withMd5('files', 'AAA')) f.key],
+            ['with'],
+          );
+          expect(
+            await store.list('files', ''),
+            hasLength(2),
+            reason: 'no record was lost',
+          );
+        },
+      );
+
       test(
         'a new index added in a later version keeps every record and fills itself',
         () async {

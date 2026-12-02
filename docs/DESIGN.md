@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-12-01 (the notes of use grouped, and what deletes issued together cost; a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-12-01 (an index over the digest in the metadata, `withMd5`; the notes of use grouped, and what deletes issued together cost; a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -52,11 +52,41 @@ through `idb_sqflite` elsewhere, sembast in memory in tests). Layout version 2.
 | `repairs` | `partition` | whether the partition's records have been checked against its files in this database; for a repair that is not done, its generation, the last key it dealt with, whether it is a routine sweep, the prefixes the cache changed meanwhile, and its counts; when the last one finished |
 | `changed` | `[partition, key]` | while a partition's repair is pending, the keys the cache changed since it became pending (section 6). Empty otherwise |
 
-`records` has four indexes, each led by the partition so that every order is a range over
+`records` has five indexes, each led by the partition so that every order is a range over
 one partition: `[partition, lastModified]` (oldest written, and expiry), `[partition,
 lastUsed]` (least recently used), `[partition, accessCount, lastUsed]` (least frequently
-used) and `[partition, size]`. They are what `UsageSource.candidates` reads: the objects to
-evict first are an index scan, with no listing.
+used), `[partition, size]` and `[partition, metadata.md5]`. The first four are what
+`UsageSource.candidates` reads: the objects to evict first are an index scan, with no
+listing.
+
+**The digest index** (`byMd5`, schema version 3) answers "which objects have this digest":
+`ComposedBackend.withMd5(md5)`. It is an index over a key path *into* the record's metadata
+(`metadata.md5`), not a field of its own, so nothing about how a record is written changed:
+a record is in the index when its metadata has the key `md5MetadataKey` (`md5`), whichever
+way it got there (a write, `patchMetadata`, `updateMetadata`, a copy, a repair from a
+snapshot), and leaves it when the key goes. The value is the caller's: base64 of the raw
+16 bytes, as Cloud Storage reports it; nothing here computes it or checks it against the
+bytes. An object written without it is not in the index. Opening a database made at version
+2 creates the index, and the database fills it from the records it holds (a test builds a
+version 2 database by hand, and the fixture files made by earlier builds open and answer).
+A key path into a map inside a compound key path works on all three engines (`sembast` in
+memory, `idb_sqflite` and Chrome's IndexedDB), and a record that lacks the key is not in the
+index on any of them; each is tested.
+
+What it costs, measured on a Mac over SQLite (`tool/bench_md5_index.dart`, entries of 1 KB
+each written with its digest, runs taken at the commit before and at this one):
+
+| | Before | With the index |
+| --- | --- | --- |
+| A write alone, 5,000 entries (p50) | 4.05 to 4.56 ms | 3.80 to 4.29 ms |
+| A burst of 50 writes begun together | 36.8 to 42.7 ms | 39.6 to 49.2 ms (once 94.7) |
+| Filling 5,000 entries, 50 at a time | 4.0 to 4.1 s | 4.3 to 5.0 s |
+| `withMd5`, a digest that is there (p50) | no index: a listing of every record, 28.7 ms at 5,000 and 144 ms at 20,000 | 0.09 to 0.15 ms at 5,000; 0.10 to 0.21 ms at 20,000 |
+| `withMd5`, a digest that is not (p50) | the same listing | 0.09 to 0.14 ms at 5,000; 0.09 to 0.14 ms at 20,000 |
+
+A write alone costs the same; bursts and bulk fills cost about 5 to 15% more, for the one
+index row each record adds. The lookup stays flat as the partition grows, where the listing
+it replaces grows with it.
 
 ## 2. The problem
 

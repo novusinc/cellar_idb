@@ -39,6 +39,10 @@ class DyingMetadataStore implements JournaledMetadataStore {
       _alive(() => inner.list(partition, prefix));
 
   @override
+  Future<List<ObjectInfo>> withMd5(String partition, String md5) =>
+      _alive(() => inner.withMd5(partition, md5));
+
+  @override
   Future<void> commit(String partition, ObjectInfo info) =>
       _alive(() => inner.commit(partition, info));
 

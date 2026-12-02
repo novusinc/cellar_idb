@@ -5,7 +5,8 @@ library;
 
 export 'src/composed_backend.dart'
     show ComposedBackend, LegacySidecarsFound, StagedBytesLost;
-export 'src/idb_file_metadata_store.dart' show IdbFileMetadataStore;
+export 'src/idb_file_metadata_store.dart'
+    show IdbFileMetadataStore, md5MetadataKey;
 export 'src/journal.dart'
     show JournalEntry, JournaledMetadataStore, OwedOperation, RepairState;
 export 'src/repair_lock.dart'
