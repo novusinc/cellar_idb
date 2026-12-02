@@ -1,6 +1,6 @@
 # How cellar_idb keeps bytes and records in sync
 
-Created 2026-11-29 · Updated 2026-12-01 (an index over the digest in the metadata, `withMd5`; the notes of use grouped, and what deletes issued together cost; a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
+Created 2026-11-29 · Updated 2026-12-02 (an import can be given its CRC-32; an index over the digest in the metadata, `withMd5`; the notes of use grouped, and what deletes issued together cost; a directory written by `FileSystemBackend` is reported when this backend adopts it (E41); what the key layout costs, measured, and the sweep's figures corrected; the settles of a burst grouped (E40); `repaired` waits for the sweep it was asked for (E39); a whole sweep at every open; what the walk holds, measured; a checksum in each record; writes and reads in groups; folder flushes off the calling isolate; fewer statements a write; the repair made incremental: a routine sweep, a listing in key order, one runner by the platform's lock; folders flushed)
 
 This is the design of `cellar_idb`, for someone reviewing it or taking it over: what it
 stores and where, how a file and its record are kept in agreement without a transaction
@@ -318,8 +318,17 @@ A stream read finds it at its end, after the bytes.
 - **Never on a hint alone.** What the backend knows may be stale, so a read that disagrees
   is looked at again, in turn with the backend's file operations, before anything goes: the
   record read afresh, a rename on its way left alone, the file summed again (edge case E36).
-- **Not checked:** `readRange` and `materialize` (a part, or a path handed over), and an
-  import, whose bytes do not pass through to be summed. A record a repair makes takes the
+- **An import is given its sum, or has none.** Its bytes do not pass through to be summed (a
+  move is a rename), and reading a moved-in video again would cost a whole read. A caller that
+  has read them already (to hash them, say) gives the CRC-32 under `crc32MetadataKey`, and the
+  record keeps it. **It is not trusted:** this backend did not sum those bytes, so the first
+  whole read of the object in a session checks them like any other, in the session of the
+  import too (a write's bytes, which it did sum, count as checked at once). A value that is
+  wrong costs the object, so it is the caller's to get right; one that is not a CRC-32 is
+  refused before anything is staged. The key is never kept among the metadata, and `write`,
+  `copy`, `updateMetadata` and `patchMetadata` ignore it. An import given none has none, and a
+  read of it is not checked.
+- **Not checked:** `readRange` and `materialize` (a part, or a path handed over). A record a repair makes takes the
   checksum from the snapshot only for the same write, the same size and time (edge case
   E37); otherwise it has none, and its reads are not checked.
 - **What it costs:** a write sums 1 MB in about 1.1 ms, a slice of 256 KB at a time so that

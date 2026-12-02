@@ -3,6 +3,7 @@
 /// devices), with the bytes in a `DataStore`.
 library;
 
+export 'src/checksum.dart' show Checksum, crc32MetadataKey;
 export 'src/composed_backend.dart'
     show ComposedBackend, LegacySidecarsFound, StagedBytesLost;
 export 'src/idb_file_metadata_store.dart'

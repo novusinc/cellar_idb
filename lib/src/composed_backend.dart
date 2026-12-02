@@ -797,21 +797,52 @@ class ComposedBackend
   }) async {
     checkNotDisposed();
     validateKey(key);
-    // Not summed: the bytes do not pass through here (a move is a rename, a copy the
-    // system's), and reading a moved-in video again to sum it would cost a whole read.
-    // Its record has no checksum, and a read of it is not checked.
+    // Not summed here: the bytes do not pass through (a move is a rename, a copy the
+    // system's), and reading a moved-in video again to sum it would cost a whole read. A
+    // caller that has read them already gives the sum ([crc32MetadataKey]), which the record
+    // keeps but this backend has not verified, so the first whole read of the session does.
+    // Without one the record has none, and a read of it is not checked.
+    final given = _givenChecksum(options.metadata);
     final staged = await _stage(() => _data.stageFile(path, move: move));
     await _commit(
       key,
       staged,
       options.contentType,
       options.metadata,
+      checksum: given,
+      checked: false,
       // A file that was moved in goes back where it was if its record cannot be
       // written: it may be the only copy. Edge case E3 (docs/DESIGN.md, section 12);
       // guarded by "a file moved in is given back when its record cannot be committed".
       giveBackTo: move ? path : null,
     );
   }
+
+  /// The CRC-32 an importer gave in [metadata] under [crc32MetadataKey], or null. Refused before
+  /// anything is staged when it is not a CRC-32: a number from 0 to 4294967295.
+  static int? _givenChecksum(Map<String, String> metadata) {
+    final raw = metadata[crc32MetadataKey];
+    if (raw == null) return null;
+    final value = int.tryParse(raw);
+    if (value == null || value < 0 || value > 0xffffffff) {
+      throw ArgumentError.value(
+        raw,
+        'options.metadata[$crc32MetadataKey]',
+        'is not a CRC-32: a whole number from 0 to 4294967295',
+      );
+    }
+    return value;
+  }
+
+  /// [metadata] without [crc32MetadataKey]: it is how an import is given its sum, never
+  /// something a record keeps among the caller's own metadata.
+  static Map<K, V> _withoutChecksumKey<K, V>(Map<K, V> metadata) =>
+      metadata.containsKey(crc32MetadataKey)
+      ? {
+          for (final entry in metadata.entries)
+            if (entry.key != crc32MetadataKey) entry.key: entry.value,
+        }
+      : metadata;
 
   /// Stages bytes, and marks them as this backend's own until they are committed: from
   /// before they are on the disk ([_staging]), and by their id once it is known.
@@ -834,6 +865,7 @@ class ComposedBackend
     Map<String, String> callerMetadata, {
     String? giveBackTo,
     int? checksum,
+    bool? checked,
   }) async {
     try {
       final before = _listeners.isEmpty ? 0 : await _total();
@@ -846,7 +878,7 @@ class ComposedBackend
             size: staged.size,
             lastModified: staged.modified,
             contentType: contentType,
-            metadata: callerMetadata,
+            metadata: _withoutChecksumKey(callerMetadata),
           ),
           staged: staged.id,
           checksum: checksum,
@@ -860,8 +892,9 @@ class ComposedBackend
         }
         rethrow;
       }
-      // Bytes this backend wrote count as checked (with a checksum to check against).
-      _know(key, checksum, checked: checksum != null);
+      // Bytes this backend wrote count as checked (with a checksum to check against); an
+      // import's do not, even with one given: nobody here has summed them.
+      _know(key, checksum, checked: checked ?? checksum != null);
       final settled = await _afterCommit(key: key, note: note);
       if (settled.staged != staged.id) {
         // Another write, or a delete, of the key was committed before these bytes
@@ -1180,7 +1213,7 @@ class ComposedBackend
       partition,
       key,
       contentType: contentType,
-      metadata: metadata,
+      metadata: _withoutChecksumKey(metadata),
     );
   }
 
@@ -1188,7 +1221,7 @@ class ComposedBackend
   Future<void> patchMetadata(String key, Map<String, String?> changes) async {
     checkNotDisposed();
     await _bringBack(key);
-    return _metadata.patch(partition, key, changes);
+    return _metadata.patch(partition, key, _withoutChecksumKey(changes));
   }
 
   /// While the repair is pending, makes the record of [key] now if its file is there
