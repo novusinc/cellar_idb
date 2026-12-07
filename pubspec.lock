@@ -45,8 +45,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "56f497c26e8a0699f33c75e53da0e3c24dc4e22f"
-      resolved-ref: "56f497c26e8a0699f33c75e53da0e3c24dc4e22f"
+      ref: b491f40a95925f86698e10757bf82af0584402a7
+      resolved-ref: b491f40a95925f86698e10757bf82af0584402a7
       url: "https://github.com/novusinc/cellar"
     source: git
     version: "0.0.0"
@@ -54,8 +54,8 @@ packages:
     dependency: "direct dev"
     description:
       path: cellar_test
-      ref: "56f497c26e8a0699f33c75e53da0e3c24dc4e22f"
-      resolved-ref: "56f497c26e8a0699f33c75e53da0e3c24dc4e22f"
+      ref: b491f40a95925f86698e10757bf82af0584402a7
+      resolved-ref: b491f40a95925f86698e10757bf82af0584402a7
       url: "https://github.com/novusinc/cellar"
     source: git
     version: "0.0.0"
@@ -143,8 +143,8 @@ packages:
     dependency: transitive
     description:
       path: fs
-      ref: "9c96b6883eda702dade70a8dbc255bb04c41d3d6"
-      resolved-ref: "9c96b6883eda702dade70a8dbc255bb04c41d3d6"
+      ref: "98c62e376526ff221851ef67764816b2d53a8633"
+      resolved-ref: "98c62e376526ff221851ef67764816b2d53a8633"
       url: "https://github.com/novusinc/fs_shim"
     source: git
     version: "2.8.0"

@@ -17,7 +17,7 @@ void main() {
       newData: () async {
         final dir = await Directory.systemTemp.createTemp('cellar_idb_data_');
         return (
-          FileDataStore(dir.path) as DataStore,
+          FsShimDataStore(dir.path) as DataStore,
           () => dir.delete(recursive: true),
         );
       },

@@ -33,7 +33,7 @@ void main() {
 
   Future<ComposedBackend> open() => ComposedBackend.open(
     partition: 'files',
-    data: FileDataStore(dir.path),
+    data: FsShimDataStore(dir.path),
     metadata: store,
     onError: (error, stackTrace) => errors.add(error),
   );

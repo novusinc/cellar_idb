@@ -30,7 +30,7 @@ void main() {
 /// A temp folder holding the partition's files, the SQLite file and its snapshot, and
 /// the files an import moves in.
 class _NativePlatform implements ScenarioPlatform {
-  _NativePlatform(this._dir) : files = FileDataStore('${_dir.path}/data') {
+  _NativePlatform(this._dir) : files = FsShimDataStore('${_dir.path}/data') {
     Directory(_imports).createSync(recursive: true);
   }
 
@@ -47,7 +47,7 @@ class _NativePlatform implements ScenarioPlatform {
   String get _imports => '${_dir.path}/imports';
 
   @override
-  DataStore openData() => FileDataStore('${_dir.path}/data');
+  DataStore openData() => FsShimDataStore('${_dir.path}/data');
 
   @override
   Future<OpenedTab> openFirst(DateTime Function() now) async {
