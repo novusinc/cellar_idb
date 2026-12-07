@@ -30,7 +30,7 @@ const int seeds = 6;
 /// One OPFS folder and one IndexedDB database, named for the seed's run.
 class _BrowserPlatform implements ScenarioPlatform {
   _BrowserPlatform() : _name = 'cidb_scenario_${Random().nextInt(1 << 30)}' {
-    files = OpfsDataStore(_name);
+    files = FsShimDataStore(_name);
   }
 
   final String _name;
@@ -44,7 +44,7 @@ class _BrowserPlatform implements ScenarioPlatform {
   bool _made = true;
 
   @override
-  DataStore openData() => OpfsDataStore(_name);
+  DataStore openData() => FsShimDataStore(_name);
 
   @override
   Future<OpenedTab> openFirst(DateTime Function() now) async {

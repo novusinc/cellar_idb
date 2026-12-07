@@ -19,7 +19,7 @@ void main() {
     (engine) => runBackendBattery(
       engine,
       newData: () async {
-        final data = OpfsDataStore('cidb_battery_${random.nextInt(1 << 30)}');
+        final data = FsShimDataStore('cidb_battery_${random.nextInt(1 << 30)}');
         return (
           data as DataStore,
           () async {
