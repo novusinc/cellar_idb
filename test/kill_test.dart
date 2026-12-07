@@ -171,7 +171,7 @@ void main() {
         );
         final opened = await reopen();
         expect(opened.isNew, isFalse, reason: opened.events.join('; '));
-        final data = FileDataStore('${dir.path}/data');
+        final data = FsShimDataStore('${dir.path}/data');
         leftToFinish +=
             (await opened.store.owedOperations('files')).length +
             (await data.listStaged()).length;

@@ -14,7 +14,7 @@ void main() {
   late Directory dir;
   late Directory dataDir;
   late String path;
-  late FileDataStore data;
+  late FsShimDataStore data;
   // An hour after the files of a test are written, so that none is "in progress".
   late DateTime clock;
   final errors = <Object>[];
@@ -27,7 +27,7 @@ void main() {
     dir = await Directory.systemTemp.createTemp('cellar_idb_snap_');
     dataDir = Directory('${dir.path}/data')..createSync();
     path = '${dir.path}/meta.db';
-    data = FileDataStore(dataDir.path);
+    data = FsShimDataStore(dataDir.path);
     clock = DateTime.now().add(const Duration(hours: 1));
     errors.clear();
     backends.clear();

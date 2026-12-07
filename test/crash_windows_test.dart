@@ -17,7 +17,7 @@ void main() {
       newSpace: () async {
         final dir = await Directory.systemTemp.createTemp('cellar_idb_crash_');
         return (
-          () => FileDataStore(dir.path) as DataStore,
+          () => FsShimDataStore(dir.path) as DataStore,
           () => dir.delete(recursive: true),
         );
       },

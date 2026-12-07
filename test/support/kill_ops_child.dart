@@ -27,7 +27,7 @@ Future<void> main(List<String> args) async {
   );
   final backend = await ComposedBackend.open(
     partition: 'files',
-    data: FileDataStore('${args[0]}/data'),
+    data: FsShimDataStore('${args[0]}/data'),
     metadata: opened.store,
   );
   final random = Random(int.parse(args[1]));

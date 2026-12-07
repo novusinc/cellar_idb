@@ -34,7 +34,7 @@ void main() {
         });
         return ComposedBackend.open(
           partition: 'files',
-          data: FileDataStore(dir.path),
+          data: FsShimDataStore(dir.path),
           metadata: metadata,
         );
       }()),
