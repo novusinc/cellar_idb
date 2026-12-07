@@ -21,6 +21,9 @@ class DyingMetadataStore implements JournaledMetadataStore {
   /// Whether it has died.
   bool dead = false;
 
+  @override
+  Future<void> followBackupOf(DataStore data) => inner.followBackupOf(data);
+
   /// When set, a commit of staged bytes waits for it before it happens: a commit that
   /// is slow to come (a database another tab keeps busy, a process suspended).
   Completer<void>? holdCommit;

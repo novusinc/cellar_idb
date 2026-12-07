@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cellar/cellar_lowlevel.dart' show BackupExcludable;
 import 'package:cellar_idb/src/idb_file_metadata_store.dart';
 import 'package:cellar_idb/src/sqlite/guarded_database_factory.dart';
 import 'package:cellar_idb/src/sqlite/snapshot_file.dart';
@@ -172,6 +173,11 @@ class _State {
 ///
 /// A file that cannot be opened twice running is set aside too: the records are
 /// repaired from the bytes and the snapshot, and nothing of the bytes is touched.
+///
+/// **Backups.** [directory] is the database's own. When a partition whose data store is
+/// told `osBackup: false` opens on this database, the folder is taken out of the
+/// device's backups, with the database, its snapshot and the copies set aside. A folder
+/// takes everything in it along, so one that holds anything else is refused.
 Future<OpenedMetadata> openSqliteMetadataStore({
   required DatabaseFactory factory,
   required String directory,
@@ -344,6 +350,8 @@ Future<OpenedMetadata> openSqliteMetadataStore({
 
   state.format = format;
   state.write(stateFile);
+  store.backupExclusion = (excluded) =>
+      _excludeFromBackup(directory, name, excluded);
   return OpenedMetadata(
     store,
     MetadataSnapshotter(
@@ -355,6 +363,32 @@ Future<OpenedMetadata> openSqliteMetadataStore({
     events,
     isNew: isNew,
   );
+}
+
+/// Takes [directory], so everything the database [name] writes, out of backups by the
+/// means of [store]. What else the folder held would go with it, so that is refused.
+Future<void> _excludeFromBackup(
+  String directory,
+  String name,
+  BackupExcludable store,
+) async {
+  final others = [
+    await for (final entity in Directory(directory).list())
+      if (entity.uri.pathSegments.lastWhere((part) => part.isNotEmpty)
+          case final String file
+          when !file.startsWith(name) &&
+              !file.startsWith('.cellar_idb_lock_') &&
+              file != '.DS_Store')
+        file,
+  ];
+  if (others.isNotEmpty) {
+    throw StateError(
+      'The metadata database needs a folder of its own: "$directory" also holds '
+      '${others.take(3).join(', ')}, which excluding it from backups would take '
+      'out too.',
+    );
+  }
+  await store.excludeAlongside(directory);
 }
 
 /// The quarantined database files beside [name] in [directory], without their

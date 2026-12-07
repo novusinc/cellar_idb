@@ -95,6 +95,22 @@ records from the data store's listing and the latest snapshot. A kill (SIGKILL) 
 of a commit, of a repair, or of file operations (six kills of a process doing concurrent
 writes, overwrites and deletes) leaves the database whole and the files in sync with it.
 
+## Backups
+
+A data store told `osBackup: false` keeps its files out of device backups (iCloud, Time
+Machine), and **the records go with them, with nothing more to set**: when such a partition
+opens on a database from `openSqliteMetadataStore`, the database's folder is excluded, with
+the snapshot and the copies set aside. Two things follow:
+
+- **Give the database a folder of its own.** An excluded folder takes everything in it along,
+  so one that holds anything else is refused.
+- **One database cannot be both.** If some partitions are backed up and some are not, open a
+  database (in its own folder) for each kind; the open throws otherwise.
+
+A database you open yourself, without `openSqliteMetadataStore`, is yours to exclude. On
+Android neither cellar nor this package can exclude anything: name the folders in the app's
+backup rules. A browser backs up none of it.
+
 ## Pins
 
 `pubspec.yaml` pins `cellar` and `idb_sqflite` by git commit, both our forks, and
