@@ -21,9 +21,9 @@ void main() {
       newSpace: () async {
         final name = 'cidb_crash_${random.nextInt(1 << 30)}';
         return (
-          () => OpfsDataStore(name) as DataStore,
+          () => FsShimDataStore(name) as DataStore,
           () async {
-            final data = OpfsDataStore(name);
+            final data = FsShimDataStore(name);
             await data.deletePrefix('');
             await data.dispose();
           },

@@ -27,15 +27,13 @@ platforms:
 
 dependencies:
   # The fork of cellar (github.com/novusinc/cellar), by the commit this package is
-  # tested with: the tip of its pull request #38, which takes the in-memory ledger out
-  # (a partition that enforces its cap on write needs a UsageSource, as this package's
-  # backend is) on top of the repair by partition (#32), the write in two steps (#33),
-  # the Windows rename (#34), the folder flushes (#35, #37) and the listing in key
-  # order (#36). The commit stays in the fork's history when #38 is merged.
+  # tested with: the tip of its pull request #40, with `FsShimDataStore` (#39), the
+  # browser's bytes through our fs_shim fork, and its file paths there (#40). The
+  # commit stays in the fork's history when #40 is merged.
   cellar:
     git:
       url: https://github.com/novusinc/cellar
-      ref: 6c7f676914b854f77bdfb508e79caa32f319cfa6
+      ref: 0364f4abb29c3161c9421e9c23f099855e96ea0e
 
   # The IndexedDB API, on the browser's IndexedDB and on sembast (tests).
   idb_shim: ^2.11.3
@@ -68,9 +66,9 @@ dev_dependencies:
   cellar_test:
     git:
       url: https://github.com/novusinc/cellar
-      ref: 6c7f676914b854f77bdfb508e79caa32f319cfa6
+      ref: 0364f4abb29c3161c9421e9c23f099855e96ea0e
       path: cellar_test
 
   lints: ^6.0.0
-  test: ^1.31.0
+  test: ^1.33.0
   sqflite_common_ffi: ^2.4.7
