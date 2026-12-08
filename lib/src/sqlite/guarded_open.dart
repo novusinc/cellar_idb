@@ -209,22 +209,6 @@ String _folderOf(String directory, String name) {
   return '$directory/${dot > 0 ? name.substring(0, dot) : '${name}_db'}';
 }
 
-/// Moves a database written before it had a folder of its own into [folder], with what
-/// goes with it. The database file goes last, so a move cut short is taken up again.
-void _moveIn(String directory, String folder, String name) {
-  final old = File('$directory/$name');
-  if (!old.existsSync() || File('$folder/$name').existsSync()) return;
-  Directory(folder).createSync(recursive: true);
-  for (final entity in Directory(directory).listSync(followLinks: false)) {
-    if (entity is! File) continue;
-    final file = entity.uri.pathSegments.last;
-    if (file != name && file.startsWith(name)) {
-      entity.renameSync('$folder/$file');
-    }
-  }
-  old.renameSync('$folder/$name');
-}
-
 /// Opens the metadata database `$name`, in a folder of its own inside [directory]
 /// (named as the database, without the extension), on [factory] (the platform's
 /// sqflite factory) and **always returns a usable store**, protecting what is in the
@@ -269,7 +253,6 @@ Future<OpenedMetadata> openSqliteMetadataStore({
 }) async {
   final clock = now ?? DateTime.now;
   final folder = _folderOf(directory, name);
-  _moveIn(directory, folder, name);
   final path = '$folder/$name';
   final copyPath = '$path.before-upgrade';
   final stateFile = File('$path.state.json');

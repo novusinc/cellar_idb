@@ -4,7 +4,6 @@
 library;
 
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:cellar/cellar_lowlevel.dart';
 import 'package:cellar_idb/cellar_idb.dart';
@@ -149,26 +148,6 @@ void main() {
     await partition(metadata, 'cache', backedUp: false);
 
     expect(marks, [(folder(), false)]);
-  });
-
-  test('a database written beside the directory is moved in, whole', () async {
-    // As the earlier layout left it: made, then put where it used to be.
-    final first = await database();
-    final writer = await partition(first, 'a', backedUp: true);
-    await writer.write('k', Uint8List.fromList([1, 2, 3]));
-    await first.snapshotter.maybeWrite();
-    await closeAll();
-    for (final file in Directory(folder()).listSync().whereType<File>()) {
-      file.renameSync('${root.path}/${file.uri.pathSegments.last}');
-    }
-    Directory(folder()).deleteSync();
-
-    final again = await database();
-    final reader = await partition(again, 'a', backedUp: true);
-
-    expect(again.isNew, isFalse);
-    expect((await reader.head('k'))?.size, 3);
-    expect(root.listSync().whereType<File>(), isEmpty);
   });
 
   group('on a Mac, through the system', () {

@@ -42,7 +42,8 @@ void main() {
       setUp(() async {
         // Open a copy: a fixture is never changed.
         work = await Directory.systemTemp.createTemp('cellar_idb_fixture_');
-        File('${fixture.path}/meta.db').copySync('${work.path}/meta.db');
+        Directory('${work.path}/meta').createSync();
+        File('${fixture.path}/meta.db').copySync('${work.path}/meta/meta.db');
         expected =
             jsonDecode(File('${fixture.path}/expected.json').readAsStringSync())
                 as Map<String, Object?>;
