@@ -26,7 +26,8 @@ void main() {
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('cellar_idb_snap_');
     dataDir = Directory('${dir.path}/data')..createSync();
-    path = '${dir.path}/meta.db';
+    path = '${dir.path}/meta/meta.db';
+    Directory('${dir.path}/meta').createSync();
     data = FsShimDataStore(dataDir.path);
     clock = DateTime.now().add(const Duration(hours: 1));
     errors.clear();
@@ -151,9 +152,10 @@ void main() {
           opened.snapshotter.writeNow(),
           opened.snapshotter.writeNow(),
         ]);
-        final left = dir.listSync().whereType<File>().where(
-          (f) => f.path.contains('.snapshot.gz'),
-        );
+        final left = Directory('${dir.path}/meta')
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.contains('.snapshot.gz'));
         expect(left, hasLength(1));
         await backend.dispose();
         await opened.store.close();

@@ -139,6 +139,8 @@ class ComposedBackend
     void Function(String key)? onLost,
     void Function(RepairReport report)? onRepaired,
   }) async {
+    // Before anything is written: the records are backed up when the objects are.
+    await metadata.followBackupOf(partition, data);
     final backend = ComposedBackend._(
       partition: partition,
       data: data,

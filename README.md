@@ -95,6 +95,24 @@ records from the data store's listing and the latest snapshot. A kill (SIGKILL) 
 of a commit, of a repair, or of file operations (six kills of a process doing concurrent
 writes, overwrites and deletes) leaves the database whole and the files in sync with it.
 
+## Backups
+
+`openSqliteMetadataStore` keeps the database in a folder of its own, inside the directory
+you give it, with the snapshot and the copies set aside. **Unless you say otherwise, that
+folder is backed up when any partition on the database is, and not when every partition is
+excluded** (`osBackup: false` on its data store), so records go where their files need them.
+
+`openSqliteMetadataStore(..., osBackup: true / false)` decides instead. Two things follow:
+
+- With some partitions backed up and some not, the excluded ones' records are in the backup,
+  though their files are not. After a restore, a record with no file is dropped.
+- With the database excluded while some partitions are backed up, their files come back
+  without content type, caller metadata and use counts, which only the records hold.
+
+If you open the database yourself, with your own engine, you choose where its files are, and
+excluding them is yours. iOS and macOS only: Android needs the app's backup rules, and a
+browser backs nothing up.
+
 ## Pins
 
 `pubspec.yaml` pins `cellar` and `idb_sqflite` by git commit, both our forks, and

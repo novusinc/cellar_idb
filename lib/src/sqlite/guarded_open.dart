@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cellar/cellar_lowlevel.dart' show setExcludedFromBackup;
 import 'package:cellar_idb/src/idb_file_metadata_store.dart';
 import 'package:cellar_idb/src/sqlite/guarded_database_factory.dart';
 import 'package:cellar_idb/src/sqlite/snapshot_file.dart';
 import 'package:cellar_idb/src/sqlite/sqlite_file_inspection.dart';
 import 'package:idb_sqflite/idb_sqflite.dart' show getIdbFactorySqflite;
+import 'package:meta/meta.dart';
 import 'package:sqflite_common/sqlite_api.dart' show DatabaseFactory;
 
 /// What the metadata database is, as far as a change of it must be noticed: this
@@ -114,7 +116,12 @@ class OpenedMetadata {
 
 /// What the last open wrote down, beside the database.
 class _State {
-  _State({this.format, this.copyMadeAt, this.copyLaunches = 0});
+  _State({
+    this.format,
+    this.copyMadeAt,
+    this.copyLaunches = 0,
+    Set<String>? backedUp,
+  }) : backedUp = backedUp ?? {};
 
   factory _State.read(File file) {
     try {
@@ -126,6 +133,7 @@ class _State {
             ? null
             : DateTime.parse(copy['madeAt']! as String),
         copyLaunches: copy == null ? 0 : copy['launches']! as int,
+        backedUp: {...?(json['backedUp'] as List<Object?>?)?.cast<String>()},
       );
     } catch (_) {
       return _State();
@@ -136,11 +144,15 @@ class _State {
   DateTime? copyMadeAt;
   int copyLaunches;
 
+  /// The partitions on the database whose objects are backed up.
+  final Set<String> backedUp;
+
   void write(File file) {
     final temp = File('${file.path}.tmp');
     temp.writeAsStringSync(
       jsonEncode({
         'format': format,
+        if (backedUp.isNotEmpty) 'backedUp': backedUp.toList(),
         if (copyMadeAt != null)
           'copy': {
             'madeAt': copyMadeAt!.toUtc().toIso8601String(),
@@ -153,7 +165,52 @@ class _State {
   }
 }
 
-/// Opens the metadata database at `$directory/$name` on [factory] (the platform's
+/// Keeps the database's folder in or out of the device's backups: as [osBackup] says,
+/// and without it, backed up when any partition on the database is, since those objects
+/// need their records. Which ones are is remembered, so one that is opened late, or not
+/// in this run, still counts.
+class _Backup {
+  _Backup(this._folder, this._osBackup, this._state, this._file, this._mark);
+
+  final String _folder;
+  final bool? _osBackup;
+  final _State _state;
+  final File _file;
+  final Future<void> Function(String directory, {required bool excluded}) _mark;
+
+  bool? _excluded;
+
+  /// The marks are set one after the other, so the last one decided is the one left.
+  Future<void> _marked = Future.value();
+
+  /// A partition has opened on the database.
+  Future<void> partition(String name, {required bool backedUp}) {
+    final changed = backedUp
+        ? _state.backedUp.add(name)
+        : _state.backedUp.remove(name);
+    if (changed) _state.write(_file);
+    return apply();
+  }
+
+  Future<void> apply() {
+    final excluded = !(_osBackup ?? _state.backedUp.isNotEmpty);
+    if (excluded != _excluded) {
+      _excluded = excluded;
+      _marked = _marked.then((_) => _mark(_folder, excluded: excluded));
+    }
+    return _marked;
+  }
+}
+
+/// The folder of the database [name]'s own in [directory]: its name without the
+/// extension.
+String _folderOf(String directory, String name) {
+  final dot = name.lastIndexOf('.');
+  return '$directory/${dot > 0 ? name.substring(0, dot) : '${name}_db'}';
+}
+
+/// Opens the metadata database `$name`, in a folder of its own inside [directory]
+/// (named as the database, without the extension), on [factory] (the platform's
 /// sqflite factory) and **always returns a usable store**, protecting what is in the
 /// file as D24 of the plan describes:
 ///
@@ -172,6 +229,13 @@ class _State {
 ///
 /// A file that cannot be opened twice running is set aside too: the records are
 /// repaired from the bytes and the snapshot, and nothing of the bytes is touched.
+///
+/// **Backups.** The database's folder, with the snapshot and the copies set aside, is
+/// backed up when any partition on the database is, and not when every one is told
+/// `osBackup: false`. [osBackup] decides instead when given. With the database left out
+/// of backups, objects that are backed up come back without their content type, caller
+/// metadata and use counts. iOS and macOS only, as for a partition.
+/// [markBackup] replaces the system call in a test.
 Future<OpenedMetadata> openSqliteMetadataStore({
   required DatabaseFactory factory,
   required String directory,
@@ -183,14 +247,18 @@ Future<OpenedMetadata> openSqliteMetadataStore({
   int copyLaunches = 3,
   Duration quarantineKept = const Duration(days: 30),
   void Function(Object error, StackTrace stackTrace)? onError,
+  bool? osBackup,
+  @visibleForTesting
+  Future<void> Function(String directory, {required bool excluded})? markBackup,
 }) async {
   final clock = now ?? DateTime.now;
-  final path = '$directory/$name';
+  final folder = _folderOf(directory, name);
+  final path = '$folder/$name';
   final copyPath = '$path.before-upgrade';
   final stateFile = File('$path.state.json');
   final events = <MetadataOpenEvent>[];
   var isNew = false;
-  Directory(directory).createSync(recursive: true);
+  Directory(folder).createSync(recursive: true);
   final state = _State.read(stateFile);
 
   Future<void> quarantine(MetadataOpenEventKind kind, String why) async {
@@ -214,7 +282,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
     );
     isNew = true;
     // Only the newest is kept.
-    for (final old in _quarantined(directory, name)) {
+    for (final old in _quarantined(folder, name)) {
       if (old.path != target) {
         old.deleteSync();
         events.add(
@@ -329,7 +397,7 @@ Future<OpenedMetadata> openSqliteMetadataStore({
     );
   }
   // A quarantined file is kept for a time and not for ever.
-  for (final old in _quarantined(directory, name)) {
+  for (final old in _quarantined(folder, name)) {
     if (clock().difference(old.lastModifiedSync()) >= quarantineKept) {
       old.deleteSync();
       events.add(
@@ -344,6 +412,16 @@ Future<OpenedMetadata> openSqliteMetadataStore({
 
   state.format = format;
   state.write(stateFile);
+  final backup = _Backup(
+    folder,
+    osBackup,
+    state,
+    stateFile,
+    markBackup ?? setExcludedFromBackup,
+  );
+  store.onPartitionBackup = backup.partition;
+  // A choice that is given holds before any partition opens.
+  if (osBackup != null) await backup.apply();
   return OpenedMetadata(
     store,
     MetadataSnapshotter(

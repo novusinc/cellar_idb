@@ -39,6 +39,13 @@ a move across partitions can be one transaction and a query can span partitions.
 store for each partition**, because a partition's folder has its own backup and OS-cache
 rules.
 
+**The database's folder and backups.** On a device `openSqliteMetadataStore` keeps the
+database in a folder of its own, backed up when any partition on it is (those objects need
+their records) and left out when every partition is, unless the caller says (`osBackup`).
+Which partitions are backed up is kept beside the database, so one that is opened late, or
+not in this run, still counts. Records of excluded partitions in a backed-up database are
+dropped by the repair after a restore, their files not being there.
+
 ### The database
 
 Five object stores (IndexedDB through `idb_shim`: the browser's own on the web, SQLite

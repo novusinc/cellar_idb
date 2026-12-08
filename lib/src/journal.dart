@@ -76,6 +76,10 @@ class JournalEntry {
 /// no record names, which are discarded. Either way, once that open has finished, every
 /// record has its file and every file has its record.
 abstract interface class JournaledMetadataStore implements FileMetadataStore {
+  /// Told of each partition before anything of it is written, with its [data] store, so
+  /// that the records can be backed up when the objects they describe are.
+  Future<void> followBackupOf(String partition, DataStore data);
+
   /// Writes [info] as the record of its key in [partition], naming [staged] as the
   /// staged object that holds its bytes and [checksum] as their CRC-32, if they were
   /// summed; updates the partition's total; and notes that the key's file is owed. In

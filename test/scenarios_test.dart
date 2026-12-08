@@ -43,7 +43,7 @@ class _NativePlatform implements ScenarioPlatform {
   @override
   final DataStore files;
 
-  String get _path => '${_dir.path}/meta.db';
+  String get _path => '${_dir.path}/meta/meta.db';
   String get _imports => '${_dir.path}/imports';
 
   @override

@@ -201,6 +201,24 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// a file whose record was lost. Set by whoever keeps snapshots.
   Future<SnapshotLookup?> Function()? snapshotSource;
 
+  /// Told of each partition that opens on this database, and whether its objects are
+  /// backed up. Set by whoever keeps the database in files the device may back up; null
+  /// in a browser, which backs nothing up, and where the caller chose the database
+  /// engine, and with it where the files are and whether they are backed up.
+  Future<void> Function(String partition, {required bool backedUp})?
+  onPartitionBackup;
+
+  @override
+  Future<void> followBackupOf(String partition, DataStore data) async {
+    await onPartitionBackup?.call(
+      partition,
+      backedUp: switch (data) {
+        final BackupExcludable store => !store.excludedFromBackup,
+        _ => true,
+      },
+    );
+  }
+
   /// The database underneath, for a package that shares its connection.
   Database get database => _database;
 
