@@ -65,7 +65,8 @@ void main() {
 
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('cellar_idb_open_');
-    path = '${dir.path}/meta.db';
+    path = '${dir.path}/meta/meta.db';
+    Directory('${dir.path}/meta').createSync();
     clock = DateTime.utc(2026, 11, 29, 12);
   });
 
@@ -105,7 +106,7 @@ void main() {
   }
 
   List<File> aside(String pattern) => [
-    for (final entity in dir.listSync())
+    for (final entity in Directory('${dir.path}/meta').listSync())
       if (entity is File && entity.path.contains(pattern)) entity,
   ];
 

@@ -111,7 +111,7 @@ void main() {
     () async {
       await runAndKill('mid-transaction', (l) => l == 'in the middle');
       expect(
-        File('${dir.path}/meta.db-journal').existsSync(),
+        File('${dir.path}/meta/meta.db-journal').existsSync(),
         isTrue,
         reason: 'a hot journal was left',
       );

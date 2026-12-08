@@ -43,7 +43,7 @@ Future<void> main(List<String> args) async {
     }
     await store.close();
     final raw = await databaseFactoryFfi.openDatabase(
-      '${args[0]}/meta.db',
+      '${args[0]}/meta/meta.db',
       options: OpenDatabaseOptions(singleInstance: false),
     );
     await raw.execute('CREATE TABLE IF NOT EXISTS scratch (b BLOB)');

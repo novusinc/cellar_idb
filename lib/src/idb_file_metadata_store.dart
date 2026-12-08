@@ -201,34 +201,22 @@ class IdbFileMetadataStore implements JournaledMetadataStore {
   /// a file whose record was lost. Set by whoever keeps snapshots.
   Future<SnapshotLookup?> Function()? snapshotSource;
 
-  /// What takes this database's files out of the device's backups, by the means of the
-  /// store given. Set by whoever opened a database that is files on a device; null in a
-  /// browser, where nothing is backed up.
-  Future<void> Function(BackupExcludable store)? backupExclusion;
-
-  /// Whether the partitions followed so far are backed up; null before the first.
-  bool? _backedUp;
-
-  /// The exclusion, done once and awaited by every excluded partition, failure and all.
-  Future<void>? _excluding;
+  /// Told of each partition that opens on this database, and whether its objects are
+  /// backed up. Set by whoever keeps the database in files the device may back up; null
+  /// in a browser, which backs nothing up, and where the caller chose the database
+  /// engine, and with it where the files are and whether they are backed up.
+  Future<void> Function(String partition, {required bool backedUp})?
+  onPartitionBackup;
 
   @override
-  Future<void> followBackupOf(DataStore data) async {
-    final exclude = backupExclusion;
-    if (exclude == null) return;
-    final excluded = switch (data) {
-      final BackupExcludable store when store.excludedFromBackup => store,
-      _ => null,
-    };
-    final backedUp = excluded == null;
-    if ((_backedUp ??= backedUp) != backedUp) {
-      throw StateError(
-        'One metadata database cannot hold the records of partitions that are '
-        'backed up and of partitions that are not. Open a second database, in a '
-        'folder of its own, for the ones that differ.',
-      );
-    }
-    if (excluded != null) await (_excluding ??= exclude(excluded));
+  Future<void> followBackupOf(String partition, DataStore data) async {
+    await onPartitionBackup?.call(
+      partition,
+      backedUp: switch (data) {
+        final BackupExcludable store => !store.excludedFromBackup,
+        _ => true,
+      },
+    );
   }
 
   /// The database underneath, for a package that shares its connection.

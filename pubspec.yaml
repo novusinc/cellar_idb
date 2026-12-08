@@ -33,7 +33,7 @@ dependencies:
   cellar:
     git:
       url: https://github.com/novusinc/cellar
-      ref: c18f45670fae2d6fc914857f133b0b8dd5be2d6a
+      ref: 8886d30a3dbabffb236137c78eb1d456d82bc3f4
 
   # The IndexedDB API, on the browser's IndexedDB and on sembast (tests).
   idb_shim: ^2.11.3
@@ -66,7 +66,7 @@ dev_dependencies:
   cellar_test:
     git:
       url: https://github.com/novusinc/cellar
-      ref: c18f45670fae2d6fc914857f133b0b8dd5be2d6a
+      ref: 8886d30a3dbabffb236137c78eb1d456d82bc3f4
       path: cellar_test
 
   lints: ^6.0.0

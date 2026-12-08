@@ -97,19 +97,21 @@ writes, overwrites and deletes) leaves the database whole and the files in sync 
 
 ## Backups
 
-A data store told `osBackup: false` keeps its files out of device backups (iCloud, Time
-Machine), and **the records go with them, with nothing more to set**: when such a partition
-opens on a database from `openSqliteMetadataStore`, the database's folder is excluded, with
-the snapshot and the copies set aside. Two things follow:
+`openSqliteMetadataStore` keeps the database in a folder of its own, inside the directory
+you give it, with the snapshot and the copies set aside. **Unless you say otherwise, that
+folder is backed up when any partition on the database is, and not when every partition is
+excluded** (`osBackup: false` on its data store), so records go where their files need them.
 
-- **Give the database a folder of its own.** An excluded folder takes everything in it along,
-  so one that holds anything else is refused.
-- **One database cannot be both.** If some partitions are backed up and some are not, open a
-  database (in its own folder) for each kind; the open throws otherwise.
+`openSqliteMetadataStore(..., osBackup: true / false)` decides instead. Two things follow:
 
-A database you open yourself, without `openSqliteMetadataStore`, is yours to exclude. On
-Android neither cellar nor this package can exclude anything: name the folders in the app's
-backup rules. A browser backs up none of it.
+- With some partitions backed up and some not, the excluded ones' records are in the backup,
+  though their files are not. After a restore, a record with no file is dropped.
+- With the database excluded while some partitions are backed up, their files come back
+  without content type, caller metadata and use counts, which only the records hold.
+
+If you open the database yourself, with your own engine, you choose where its files are, and
+excluding them is yours. iOS and macOS only: Android needs the app's backup rules, and a
+browser backs nothing up.
 
 ## Pins
 
