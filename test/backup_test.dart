@@ -173,6 +173,8 @@ void main() {
       await open('cache', backedUp: false);
       expect(await marked(), isTrue);
       await closeAll();
+      // macOS may apply an exclusion again when it is undone at once.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
 
       await open('documents', backedUp: true);
       expect(await marked(), isFalse);
