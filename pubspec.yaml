@@ -27,13 +27,14 @@ platforms:
 
 dependencies:
   # The fork of cellar (github.com/novusinc/cellar), by the commit this package is
-  # tested with: the tip of its pull request #42, with `FsShimDataStore`, the bytes of a
+  # tested with: the tip of its pull request #44, with `FsShimDataStore`, the bytes of a
   # device and a browser through our fs_shim fork, whose device calls do not block the
-  # isolate. The commit stays in the fork's history when merged.
+  # isolate and whose browser files can be written at a position. The commit stays in the
+  # fork's history when merged.
   cellar:
     git:
       url: https://github.com/novusinc/cellar
-      ref: 8bdd003bcef19b4dd86847cb5181d9b0a9444c25
+      ref: 40e89d2a9e237f12efa46e962c731ce6e42180cc
 
   # The IndexedDB API, on the browser's IndexedDB and on sembast (tests).
   idb_shim: ^2.11.3
@@ -66,7 +67,7 @@ dev_dependencies:
   cellar_test:
     git:
       url: https://github.com/novusinc/cellar
-      ref: 8bdd003bcef19b4dd86847cb5181d9b0a9444c25
+      ref: 40e89d2a9e237f12efa46e962c731ce6e42180cc
       path: cellar_test
 
   lints: ^6.0.0
